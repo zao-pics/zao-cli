@@ -1,17 +1,28 @@
 #!/usr/bin/env node
-// 造像 (Zao) 多模态 Agent Skill CLI v1.0.0（零外部依赖，需要 Node.js >= 18）
-// 支持命令：models / account / quote (estimate) / upload / generate / edit / video / task
-//          voices / speech / sfx / music / concat / overlay / smart-crop / login / logout / whoami
+// 造像 (Zao) 多模态 Agent CLI v0.6.0（零外部依赖，需要 Node.js >= 18）
+// 支持命令：login / logout / whoami / balance / status / tools / call / mcp / mcp-headers / mcp-serve
+//          models / account / quote (estimate) / upload / generate / edit / video / task
+//          voices / speech / sfx / music / concat / overlay / smart-crop
 
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  CLI_VERSION,
+  defaultClientNameForHost,
+  detectAgentHost,
+} from "./agent-setup.mjs";
+import {
+  handleBalanceCommand,
   handleLoginCommand,
   handleLogoutCommand,
+  handleMcpCommand,
+  handleMcpHeadersCommand,
+  handleStatusCommand,
   handleWhoamiCommand,
   loadSavedCredentials,
   refreshCredentialsIfNeeded,
+  runLoginWorkerCommand,
 } from "./auth.mjs";
 import {
   handleConcatCommand,
@@ -24,6 +35,12 @@ import {
   pollGeneration,
   submitGeneration,
 } from "./commands.mjs";
+import { CliError, EXIT } from "./lock.mjs";
+import {
+  handleCallCommand,
+  handleMcpServeCommand,
+  handleToolsCommand,
+} from "./mcp-client.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = path.join(__dirname, "config.json");
@@ -60,8 +77,48 @@ function consumeOptionalBool(rest, idx) {
   return { value: "true", advance: 0 };
 }
 
+function printHelp() {
+  console.log(`zao v${CLI_VERSION} — Zao (造像) Multimodal AI & MCP CLI
+
+Usage:
+  zao <command> [options]
+
+Agent & Auth Commands:
+  login [--mcp] [--via <host>] [--manual]   Sign in via OAuth 2.1 PKCE (+ auto Skill & optional MCP)
+  login --complete --request <id>           Complete remote --manual login (reads auth code from stdin)
+  login --cancel [--request <id>]           Cancel a pending login request
+  logout                                    Revoke tokens on server and remove local credentials/MCP/skill
+  whoami                                    Verify signed-in account, email, scopes, and credits (JSON)
+  balance [--json]                          Show credit balance, scopes, cap, and top-up link
+  status [--json]                           Local-only sign-in, skill, and MCP registration status
+  tools [name] [--json]                     List live Zao MCP tools (21 tools) or inspect one tool schema
+  call <tool> ['<json>'|@file|-] [--yes]    Call any Zao MCP tool (--yes required for billable tools)
+  mcp install|remove|status [--via <host>]  Manage Zao MCP registration for Claude Code/Codex/Cursor/Antigravity
+  mcp-headers / mcp-serve                   Plumbing used by MCP clients to reuse CLI sign-in
+
+REST Shortcut Commands:
+  models [--kind image|video|audio|tool]    List available models
+  account                                   Raw GET /v1/account JSON
+  quote --model <id> [spec flags]           Estimate credit cost before submitting
+  upload <file_path>                        Upload local image/video/audio and return file_url
+  generate / edit / video / task            Image generation, multi-ref edit, video, and task polling
+  voices / speech / sfx / music             Voice catalog, TTS (with SRT), SFX, and Music generation
+  concat / overlay / smart-crop             Deterministic video assembly, typography overlay, smart crop
+
+Exit codes:
+  0 ok | 1 error | 2 usage | 3 not signed in | 4 rate limited | 5 confirmation required (--yes)`);
+}
+
 export function parseArgs(argv) {
-  const [command = "models", ...rest] = argv;
+  const first = argv[0];
+  if (!first || first === "--help" || first === "-h" || first === "help") {
+    return { command: "help", positional: argv.slice(1) };
+  }
+  if (first === "--version" || first === "-v" || first === "version") {
+    return { command: "version", positional: [] };
+  }
+
+  const [command, ...rest] = argv;
   const opts = {
     command,
     positional: [],
@@ -77,11 +134,53 @@ export function parseArgs(argv) {
     wait: true,
     pollIntervalMs: 2500,
     timeoutMs: 900_000,
+    yes: false,
+    json: false,
+    mcp: false,
+    noSkill: false,
+    noDownload: false,
+    manual: false,
+    complete: false,
+    cancel: false,
+    force: false,
   };
+
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i];
     const next = rest[i + 1];
-    if (arg === "--prompt" && next !== undefined) {
+    if (arg === "--help" || arg === "-h") {
+      opts.help = true;
+    } else if (arg === "--yes" || arg === "-y") {
+      opts.yes = true;
+    } else if (arg === "--json") {
+      opts.json = true;
+    } else if (arg === "--mcp") {
+      opts.mcp = true;
+    } else if (arg === "--no-skill") {
+      opts.noSkill = true;
+    } else if (arg === "--no-download") {
+      opts.noDownload = true;
+    } else if (arg === "--manual") {
+      opts.manual = true;
+    } else if (arg === "--complete") {
+      opts.complete = true;
+    } else if (arg === "--cancel") {
+      opts.cancel = true;
+    } else if (arg === "--force") {
+      opts.force = true;
+    } else if (arg === "--via" && next !== undefined) {
+      opts.via = next;
+      i++;
+    } else if (arg === "--request" && next !== undefined) {
+      opts.request = next;
+      i++;
+    } else if (arg === "--args" && next !== undefined) {
+      opts.args = next;
+      i++;
+    } else if (arg === "--worker-ttl-ms" && next !== undefined) {
+      opts.workerTtlMs = Number(next);
+      i++;
+    } else if (arg === "--prompt" && next !== undefined) {
       opts.prompt = next;
       i++;
     } else if (arg === "--text" && next !== undefined) {
@@ -333,7 +432,7 @@ export function parseArgs(argv) {
       opts.wait = false;
     } else if (arg === "--wait") {
       opts.wait = true;
-    } else if (!arg.startsWith("--")) {
+    } else if (arg === "-" || !arg.startsWith("--")) {
       opts.positional.push(arg);
     }
   }
@@ -351,11 +450,21 @@ function parseBool(raw) {
   const s = String(raw).trim().toLowerCase();
   if (s === "true" || s === "1" || s === "yes") return true;
   if (s === "false" || s === "0" || s === "no") return false;
-  throw new Error(`布尔参数格式无效：${raw}（请使用 true 或 false）`);
+  throw new CliError(`布尔参数格式无效：${raw}（请使用 true 或 false）`, EXIT.USAGE);
 }
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function assertConfirmIfRequired(opts, commandName) {
+  if (process.env.ZAO_REQUIRE_CONFIRM === "1" && !opts.yes) {
+    throw new CliError(
+      `已启用 ZAO_REQUIRE_CONFIRM=1：请先运行 \`zao quote\` 确认积分费用，再为 \`zao ${commandName}\` 添加 \`--yes\`。`,
+      EXIT.NEEDS_CONFIRMATION,
+      "confirmation_required",
+    );
+  }
 }
 
 async function uploadMediaToStorage(baseUrl, apiKey, clientName, inputPath, expectedKind) {
@@ -363,18 +472,21 @@ async function uploadMediaToStorage(baseUrl, apiKey, clientName, inputPath, expe
     return inputPath;
   }
   if (/^http:\/\//i.test(inputPath) || inputPath.startsWith("data:")) {
-    throw new Error("参考素材请传入本地文件路径或公网 https:// 链接。");
+    throw new CliError("参考素材请传入本地文件路径或公网 https:// 链接。", EXIT.USAGE);
   }
   const abs = path.resolve(inputPath);
   const buf = fs.readFileSync(abs);
   const ext = path.extname(abs).toLowerCase();
   const inferred = EXT_TO_MEDIA[ext];
   if (!inferred) {
-    throw new Error(`不支持的本地素材后缀：${ext || "(无后缀)"}（支持 png/jpg/webp/mp4/mov/mp3/wav）`);
+    throw new CliError(
+      `不支持的本地素材后缀：${ext || "(无后缀)"}（支持 png/jpg/webp/mp4/mov/mp3/wav）`,
+      EXIT.USAGE,
+    );
   }
   const kind = expectedKind || inferred.kind;
   if (kind !== inferred.kind) {
-    throw new Error(`文件 ${path.basename(abs)} 类型为 ${inferred.kind}，与期望的 ${kind} 不匹配。`);
+    throw new CliError(`文件 ${path.basename(abs)} 类型为 ${inferred.kind}，与期望的 ${kind} 不匹配。`, EXIT.USAGE);
   }
 
   const grantResp = await fetch(`${baseUrl}/v1/uploads`, {
@@ -449,9 +561,10 @@ async function downloadFile(url, outPath) {
 }
 
 async function handleImageCommand(opts, ctx) {
+  assertConfirmIfRequired(opts, opts.command);
   const { baseUrl, apiKey, clientName } = ctx;
   const prompt = opts.prompt || opts.positional[0];
-  if (!prompt) throw new Error("缺少 --prompt 参数。");
+  if (!prompt) throw new CliError("缺少 --prompt 参数。", EXIT.USAGE);
 
   const catalog = await fetchCatalog(baseUrl, apiKey, clientName);
   const imageModels = catalog.filter((m) => (m.kind || "image") === "image");
@@ -462,7 +575,7 @@ async function handleImageCommand(opts, ctx) {
   const isEdit = opts.command === "edit" || opts.images.length > 0;
   const targetModel = opts.model
     ? imageModels.find((m) => m.id === opts.model)
-    : imageModels.find((m) => (!isEdit || m.capabilities?.supports_edit || m.supports_edit)) || imageModels[0];
+    : imageModels.find((m) => !isEdit || m.capabilities?.supports_edit || m.supports_edit) || imageModels[0];
   if (!targetModel) {
     throw new Error(`未找到图像模型：${opts.model}`);
   }
@@ -479,7 +592,7 @@ async function handleImageCommand(opts, ctx) {
   };
 
   if (isEdit) {
-    if (opts.images.length === 0) throw new Error("edit 命令需要至少一张参考图（--image）。");
+    if (opts.images.length === 0) throw new CliError("edit 命令需要至少一张参考图（--image）。", EXIT.USAGE);
     const uploadedUrls = [];
     for (const img of opts.images) {
       uploadedUrls.push(await uploadMediaToStorage(baseUrl, apiKey, clientName, img, "image"));
@@ -525,9 +638,10 @@ async function handleImageCommand(opts, ctx) {
 }
 
 async function handleVideoCommand(opts, ctx) {
+  assertConfirmIfRequired(opts, "video");
   const { baseUrl, apiKey, clientName } = ctx;
   const prompt = opts.prompt || opts.positional[0];
-  if (!prompt) throw new Error("缺少 --prompt 参数。");
+  if (!prompt) throw new CliError("缺少 --prompt 参数。", EXIT.USAGE);
 
   const catalog = await fetchCatalog(baseUrl, apiKey, clientName);
   const videoModels = catalog.filter((m) => m.kind === "video");
@@ -535,9 +649,7 @@ async function handleVideoCommand(opts, ctx) {
     throw new Error("当前造像服务没有可用的视频模型。");
   }
 
-  const targetModel = opts.model
-    ? videoModels.find((m) => m.id === opts.model)
-    : videoModels[0];
+  const targetModel = opts.model ? videoModels.find((m) => m.id === opts.model) : videoModels[0];
   if (!targetModel) {
     throw new Error(`未找到视频模型：${opts.model}`);
   }
@@ -615,7 +727,7 @@ async function handleVideoCommand(opts, ctx) {
 async function handleTaskCommand(opts, ctx) {
   const { baseUrl, apiKey, clientName } = ctx;
   const taskId = opts.positional[0];
-  if (!taskId) throw new Error("请提供任务 ID：task <generation_id>");
+  if (!taskId) throw new CliError("请提供任务 ID：task <generation_id>", EXIT.USAGE);
 
   let finalData;
   if (opts.wait) {
@@ -670,6 +782,20 @@ async function resolveAuth(opts, bundled, baseUrl) {
 
 export async function runCli(argv) {
   const opts = parseArgs(argv);
+
+  if (opts.command === "help" || opts.help) {
+    printHelp();
+    return;
+  }
+  if (opts.command === "version") {
+    console.log(CLI_VERSION);
+    return;
+  }
+  if (opts.command === "__login-worker") {
+    await runLoginWorkerCommand(opts);
+    return;
+  }
+
   const bundled = loadBundledConfig();
   const baseUrl = (
     opts.baseUrl ||
@@ -677,24 +803,106 @@ export async function runCli(argv) {
     bundled.baseUrl ||
     "https://zao.pics"
   ).replace(/\/+$/, "");
+
+  const hostInfo = opts.via ? detectAgentHost(opts) : detectAgentHost({});
   const clientName = (
     opts.client ||
     process.env.ZAO_CLIENT ||
     bundled.client ||
-    "Agent Plugin"
+    defaultClientNameForHost(hostInfo.host)
   ).trim();
 
   if (opts.command === "login") {
-    await handleLoginCommand(opts, { baseUrl, clientName });
+    await handleLoginCommand(opts, { baseUrl, clientName: opts.client || process.env.ZAO_CLIENT || bundled.client });
     return;
   }
 
   if (opts.command === "logout") {
-    handleLogoutCommand(opts);
+    await handleLogoutCommand(opts, { baseUrl });
+    return;
+  }
+
+  if (opts.command === "status") {
+    handleStatusCommand(opts, { baseUrl });
+    return;
+  }
+
+  if (opts.command === "mcp-headers") {
+    await handleMcpHeadersCommand(opts, { baseUrl });
+    return;
+  }
+
+  if (opts.command === "mcp") {
+    await handleMcpCommand(opts, { baseUrl });
+    return;
+  }
+
+  const makeForceRefresh = (currentAuthSource, getCurrentToken) => async () => {
+    if (currentAuthSource !== "credentials") return null;
+    const saved = loadSavedCredentials(baseUrl, opts.credentials);
+    if (!saved?.refresh_token) return null;
+    const refreshed = await refreshCredentialsIfNeeded(baseUrl, saved, opts.credentials, {
+      force: true,
+      failedAccessToken: getCurrentToken(),
+    });
+    return refreshed?.access_token ? refreshed.access_token.trim() : null;
+  };
+
+  if (opts.command === "mcp-serve") {
+    const authState = { authSource: "credentials", token: "" };
+    const getFreshAccessToken = async () => {
+      const resolved = await resolveAuth(opts, bundled, baseUrl);
+      authState.authSource = resolved.authSource;
+      authState.token = resolved.apiKey;
+      if (!resolved.apiKey) {
+        throw new CliError("Not signed in to Zao. Run `zao login` first.", EXIT.AUTH_REQUIRED, "auth_required");
+      }
+      return resolved.apiKey;
+    };
+    await handleMcpServeCommand(opts, {
+      baseUrl,
+      clientName,
+      buildHeaders,
+      getFreshAccessToken,
+      forceRefreshToken: async () => {
+        if (authState.authSource !== "credentials") return null;
+        const saved = loadSavedCredentials(baseUrl, opts.credentials);
+        if (!saved?.refresh_token) return null;
+        const refreshed = await refreshCredentialsIfNeeded(baseUrl, saved, opts.credentials, {
+          force: true,
+          failedAccessToken: authState.token,
+        });
+        if (refreshed?.access_token) {
+          authState.token = refreshed.access_token.trim();
+          return authState.token;
+        }
+        return null;
+      },
+    });
     return;
   }
 
   const { apiKey, authSource, savedCreds } = await resolveAuth(opts, bundled, baseUrl);
+  const ctx = {
+    baseUrl,
+    apiKey,
+    clientName,
+    cliVersion: CLI_VERSION,
+    authSource,
+    savedCreds,
+    buildHeaders,
+    parseBool,
+    sleep,
+    downloadFile,
+    uploadMediaToStorage,
+    fetchCatalog,
+    forceRefreshToken: makeForceRefresh(authSource, () => ctx.apiKey),
+  };
+
+  if (opts.command === "tools") {
+    await handleToolsCommand(opts, ctx);
+    return;
+  }
 
   if (opts.command === "models") {
     const models = await fetchCatalog(baseUrl, apiKey, clientName);
@@ -708,7 +916,7 @@ export async function runCli(argv) {
   }
 
   if (opts.command === "quote" || opts.command === "estimate") {
-    if (!opts.model) throw new Error("quote / estimate 命令需要指定 --model <model_id>。");
+    if (!opts.model) throw new CliError("quote / estimate 命令需要指定 --model <model_id>。", EXIT.USAGE);
     let modelMeta = null;
     try {
       const catalog = await fetchCatalog(baseUrl, apiKey, clientName);
@@ -726,7 +934,7 @@ export async function runCli(argv) {
     if (opts.refCount !== undefined) {
       refCount = Number(opts.refCount);
       if (!Number.isInteger(refCount) || refCount < 0) {
-        throw new Error("--ref-count 必须为非负整数。");
+        throw new CliError("--ref-count 必须为非负整数。", EXIT.USAGE);
       }
     }
 
@@ -734,7 +942,7 @@ export async function runCli(argv) {
     if (opts.refVideoSec !== undefined) {
       refVideoSec = Number(opts.refVideoSec);
       if (!Number.isFinite(refVideoSec) || refVideoSec < 0) {
-        throw new Error("--ref-video-sec 必须为非负数字。");
+        throw new CliError("--ref-video-sec 必须为非负数字。", EXIT.USAGE);
       }
     }
 
@@ -912,9 +1120,7 @@ export async function runCli(argv) {
           (rem === null || rem === undefined || rem >= data.data.credits);
       }
       if (Array.isArray(data.data.notes)) {
-        data.data.notes = data.data.notes.filter(
-          (note) => !String(note).includes("reference_video_seconds"),
-        );
+        data.data.notes = data.data.notes.filter((note) => !String(note).includes("reference_video_seconds"));
         if (data.data.notes.length === 0) delete data.data.notes;
       }
     }
@@ -924,27 +1130,25 @@ export async function runCli(argv) {
   }
 
   if (!apiKey) {
-    throw new Error(
+    throw new CliError(
       "缺少造像凭据：请先运行 `zao login`，或通过 --api-key、环境变量 ZAO_API_KEY、config.json 配置。",
+      EXIT.AUTH_REQUIRED,
+      "auth_required",
     );
   }
 
-  const ctx = {
-    baseUrl,
-    apiKey,
-    clientName,
-    authSource,
-    savedCreds,
-    buildHeaders,
-    parseBool,
-    sleep,
-    downloadFile,
-    uploadMediaToStorage,
-    fetchCatalog,
-  };
+  if (opts.command === "call") {
+    await handleCallCommand(opts, ctx);
+    return;
+  }
 
   if (opts.command === "whoami") {
     await handleWhoamiCommand(opts, ctx);
+    return;
+  }
+
+  if (opts.command === "balance") {
+    await handleBalanceCommand(opts, ctx);
     return;
   }
 
@@ -953,6 +1157,9 @@ export async function runCli(argv) {
       headers: buildHeaders(apiKey, clientName),
     });
     const data = await resp.json().catch(() => null);
+    if (resp.status === 401) {
+      throw new CliError("造像认证已过期或无效，请重新运行 `zao login`。", EXIT.AUTH_REQUIRED, "unauthorized");
+    }
     if (!resp.ok) throw new Error(data?.error?.message || `查询账户状态失败 (HTTP ${resp.status})`);
     console.log(JSON.stringify(data, null, 2));
     return;
@@ -960,7 +1167,7 @@ export async function runCli(argv) {
 
   if (opts.command === "upload") {
     const targetPath = opts.positional[0];
-    if (!targetPath) throw new Error("请提供本地文件路径：upload <file_path> [--kind image|video|audio]");
+    if (!targetPath) throw new CliError("请提供本地文件路径：upload <file_path> [--kind image|video|audio]", EXIT.USAGE);
     const fileUrl = await uploadMediaToStorage(baseUrl, apiKey, clientName, targetPath, opts.kind?.toLowerCase());
     console.log(JSON.stringify({ file_url: fileUrl }, null, 2));
     return;
@@ -987,37 +1194,45 @@ export async function runCli(argv) {
   }
 
   if (opts.command === "speech") {
+    assertConfirmIfRequired(opts, "speech");
     await handleSpeechCommand(opts, ctx);
     return;
   }
 
   if (opts.command === "sfx") {
+    assertConfirmIfRequired(opts, "sfx");
     await handleSfxCommand(opts, ctx);
     return;
   }
 
   if (opts.command === "music") {
+    assertConfirmIfRequired(opts, "music");
     await handleMusicCommand(opts, ctx);
     return;
   }
 
   if (opts.command === "concat") {
+    assertConfirmIfRequired(opts, "concat");
     await handleConcatCommand(opts, ctx);
     return;
   }
 
   if (opts.command === "overlay") {
+    assertConfirmIfRequired(opts, "overlay");
     await handleOverlayCommand(opts, ctx);
     return;
   }
 
   if (opts.command === "smart-crop") {
+    assertConfirmIfRequired(opts, "smart-crop");
     await handleSmartCropCommand(opts, ctx);
     return;
   }
 
-  throw new Error(
-    `未知命令：${opts.command}（支持 models / account / quote / estimate / upload / generate / edit / video / task / voices / speech / sfx / music / concat / overlay / smart-crop / login / logout / whoami）`,
+  throw new CliError(
+    `未知命令：${opts.command}（运行 \`zao --help\` 查看全部命令）`,
+    EXIT.USAGE,
+    "unknown_command",
   );
 }
 
@@ -1032,7 +1247,7 @@ function isDirectCliExecution() {
 
 if (isDirectCliExecution()) {
   runCli(process.argv.slice(2)).catch((err) => {
-    console.error(`Error: ${err.message || err}`);
-    process.exit(1);
+    console.error(`Error: ${err?.message || err}`);
+    process.exit(err instanceof CliError && Number.isInteger(err.exitCode) ? err.exitCode : EXIT.ERROR);
   });
 }

@@ -941,3 +941,753 @@ test("Agent Plugin CLI adapts quote parameters per modality (SFX/TTS/Music/Image
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+
+test("Zao CLI v0.6: --help, --version, balance, status, and single-flight refresh lock prevent token replay under concurrency", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zx-cli-v06-lock-"));
+  const credPath = path.join(tmpDir, "zao", "credentials.json");
+  let refreshCalls = 0;
+  let usedOldRefresh = false;
+
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const raw = Buffer.concat(chunks).toString("utf8");
+
+    if (req.url === "/.well-known/oauth-authorization-server") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          issuer: `http://127.0.0.1:${port}`,
+          authorization_endpoint: `http://127.0.0.1:${port}/oauth/authorize`,
+          token_endpoint: `http://127.0.0.1:${port}/api/oauth/token`,
+          registration_endpoint: `http://127.0.0.1:${port}/api/oauth/register`,
+          revocation_endpoint: `http://127.0.0.1:${port}/api/oauth/revoke`,
+        }),
+      );
+      return;
+    }
+
+    if (req.url === "/api/oauth/token" && req.method === "POST") {
+      const params = new URLSearchParams(raw);
+      refreshCalls += 1;
+      await new Promise((r) => setTimeout(r, 80));
+      if (params.get("refresh_token") === "zx_rt_initial") {
+        if (usedOldRefresh) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_grant", error_description: "Refresh token has already been used" }));
+          return;
+        }
+        usedOldRefresh = true;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            access_token: "zx_at_rotated_fresh",
+            refresh_token: "zx_rt_rotated_2",
+            token_type: "Bearer",
+            expires_in: 3600,
+            scope: "mcp image:generate video:generate audio:generate",
+          }),
+        );
+        return;
+      }
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid_grant" }));
+      return;
+    }
+
+    if (req.url === "/v1/account" && req.method === "GET") {
+      if (req.headers.authorization !== "Bearer zx_at_rotated_fresh") {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "expired" } }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          object: "account",
+          user: { id: "u_lock", email: "lock@example.com" },
+          credits: { unlimited: false, available: 0, next_expiry: null },
+          credential: {
+            id: "k_lock",
+            name: "Zao CLI",
+            kind: "app",
+            scopes: ["image", "video", "audio"],
+            monthly_cap: 500,
+            period_used: 100,
+            period_remaining: 400,
+          },
+          limits: { max_concurrent_tasks: 3, running_tasks: 0 },
+        }),
+      );
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. --help, empty argv, and --version
+    const { stdout: helpOut } = await execFileAsync(process.execPath, [CLI_PATH, "--help"]);
+    assert.match(helpOut, /call <tool>/);
+    const { stdout: emptyOut } = await execFileAsync(process.execPath, [CLI_PATH]);
+    assert.match(emptyOut, /Usage:/);
+    const { stdout: verOut } = await execFileAsync(process.execPath, [CLI_PATH, "--version"]);
+    assert.equal(verOut.trim(), "0.6.0");
+
+    // 2. Seed expired credentials and fire 5 concurrent `whoami` calls
+    fs.mkdirSync(path.dirname(credPath), { recursive: true });
+    fs.writeFileSync(
+      credPath,
+      JSON.stringify({
+        version: 1,
+        base_url: baseUrl,
+        client_id: "zx_client_lock",
+        access_token: "zx_at_expired",
+        refresh_token: "zx_rt_initial",
+        token_type: "Bearer",
+        expires_at: Date.now() - 10_000,
+      }),
+      { mode: 0o600 },
+    );
+
+    const results = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        execFileAsync(
+          process.execPath,
+          [CLI_PATH, "whoami", "--base-url", baseUrl, "--credentials", credPath],
+          { env: { ...process.env, ZAO_API_KEY: "" } },
+        ),
+      ),
+    );
+    assert.equal(refreshCalls, 1, "Single-flight refresh lock must hit /api/oauth/token exactly once");
+    for (const r of results) {
+      const parsed = JSON.parse(r.stdout);
+      assert.equal(parsed.user.email, "lock@example.com");
+      assert.equal(parsed.account.credits.available, 0);
+    }
+
+    // 3. balance prints top-up URL when available is 0, and --json outputs structured payload
+    const { stdout: balHuman } = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, "balance", "--base-url", baseUrl, "--credentials", credPath],
+      { env: { ...process.env, ZAO_API_KEY: "" } },
+    );
+    assert.match(balHuman, /lock@example\.com/);
+    assert.match(balHuman, new RegExp(`${baseUrl}/pricing`));
+
+    const { stdout: balJson } = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, "balance", "--json", "--base-url", baseUrl, "--credentials", credPath],
+      { env: { ...process.env, ZAO_API_KEY: "" } },
+    );
+    assert.equal(JSON.parse(balJson).topup_url, `${baseUrl}/pricing`);
+
+    // 4. status works offline with local credentials file
+    const { stdout: statusJson } = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, "status", "--json", "--base-url", baseUrl, "--credentials", credPath],
+      { env: { ...process.env, ZAO_API_KEY: "" } },
+    );
+    const st = JSON.parse(statusJson);
+    assert.equal(st.signed_in, true);
+    assert.equal(st.has_refresh_token, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Zao CLI v0.6: detached login worker survives timeout and rejoins; rejects tampered iss; supports --manual + revoke", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zx-cli-v06-login-"));
+  const credPath = path.join(tmpDir, "zao", "credentials.json");
+  let registerCount = 0;
+  let lastClientName = "";
+  const revokedTokens = [];
+  const issuedCodes = new Map();
+
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const raw = Buffer.concat(chunks).toString("utf8");
+
+    if (req.url === "/.well-known/oauth-authorization-server") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          issuer: `http://127.0.0.1:${port}`,
+          authorization_endpoint: `http://127.0.0.1:${port}/oauth/authorize`,
+          token_endpoint: `http://127.0.0.1:${port}/api/oauth/token`,
+          registration_endpoint: `http://127.0.0.1:${port}/api/oauth/register`,
+          revocation_endpoint: `http://127.0.0.1:${port}/api/oauth/revoke`,
+        }),
+      );
+      return;
+    }
+
+    if (req.url === "/api/oauth/register" && req.method === "POST") {
+      registerCount += 1;
+      const body = JSON.parse(raw);
+      lastClientName = body.client_name;
+      res.writeHead(201, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ client_id: `zx_client_${registerCount}`, redirect_uris: body.redirect_uris }));
+      return;
+    }
+
+    if (req.url?.startsWith("/oauth/authorize")) {
+      const u = new URL(req.url, `http://127.0.0.1:${port}`);
+      const code = `zx_code_${crypto.randomBytes(4).toString("hex")}`;
+      issuedCodes.set(code, {
+        clientId: u.searchParams.get("client_id"),
+        redirectUri: u.searchParams.get("redirect_uri"),
+        challenge: u.searchParams.get("code_challenge"),
+      });
+      const cb = new URL(u.searchParams.get("redirect_uri"));
+      cb.searchParams.set("code", code);
+      cb.searchParams.set("state", u.searchParams.get("state") || "");
+      cb.searchParams.set("iss", u.searchParams.get("tamper_iss") ? "https://evil.example" : `http://127.0.0.1:${port}`);
+      res.writeHead(302, { Location: cb.toString() });
+      res.end();
+      return;
+    }
+
+    if (req.url === "/api/oauth/token" && req.method === "POST") {
+      const params = new URLSearchParams(raw);
+      const record = issuedCodes.get(params.get("code"));
+      assert.ok(record, "expected known auth code");
+      assert.equal(params.get("client_id"), record.clientId);
+      assert.equal(params.get("redirect_uri"), record.redirectUri);
+      const computed = crypto.createHash("sha256").update(params.get("code_verifier") || "", "ascii").digest("base64url");
+      assert.equal(computed, record.challenge);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          access_token: `zx_at_${params.get("code")}`,
+          refresh_token: `zx_rt_${params.get("code")}`,
+          token_type: "Bearer",
+          expires_in: 3600,
+          scope: "mcp image:generate video:generate audio:generate",
+        }),
+      );
+      return;
+    }
+
+    if (req.url === "/api/oauth/revoke" && req.method === "POST") {
+      const params = new URLSearchParams(raw);
+      revokedTokens.push(params.get("token"));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ revoked: true }));
+      return;
+    }
+
+    if (req.url === "/v1/account") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          object: "account",
+          user: { id: "u_manual", email: "manual@example.com" },
+          credits: { unlimited: false, available: 420, next_expiry: null },
+          credential: { id: "k1", name: lastClientName, kind: "app", scopes: ["image"], monthly_cap: null, period_used: 0, period_remaining: null },
+          limits: { max_concurrent_tasks: 2, running_tasks: 0 },
+        }),
+      );
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. First `zao login` times out quickly, leaving background worker alive
+    const timedOut = await new Promise((resolve) => {
+      const child = spawn(
+        process.execPath,
+        [CLI_PATH, "login", "--base-url", baseUrl, "--no-browser", "--no-skill", "--credentials", credPath, "--timeout-ms", "450"],
+        { env: { ...process.env, ZAO_API_KEY: "", ZAO_NO_BROWSER: "1", CLAUDECODE: "1" } },
+      );
+      let stderr = "";
+      child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+      child.once("close", (code) => resolve({ code, stderr }));
+    });
+    assert.notEqual(timedOut.code, 0);
+    assert.equal(lastClientName, "Zao for Claude Code");
+    const urlMatch = timedOut.stderr.match(/http:\/\/127\.0\.0\.1:\d+\/oauth\/authorize\S+/);
+    assert.ok(urlMatch, `expected authorize URL in stderr: ${timedOut.stderr}`);
+
+    // User finishes approving in browser AFTER foreground timed out
+    await fetch(urlMatch[0], { redirect: "follow" });
+
+    // Second `zao login` adopts completed result without registering a second client
+    const { stdout: rejoinOut } = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, "login", "--base-url", baseUrl, "--no-browser", "--no-skill", "--credentials", credPath],
+      { env: { ...process.env, ZAO_API_KEY: "", ZAO_NO_BROWSER: "1" } },
+    );
+    const rejoinJson = JSON.parse(rejoinOut);
+    assert.equal(rejoinJson.logged_in, true);
+    assert.equal(rejoinJson.rejoined, true);
+    assert.equal(rejoinJson.user.email, "manual@example.com");
+    assert.equal(registerCount, 1);
+
+    // 2. Tampered `iss` on callback must be rejected
+    const badIss = await new Promise((resolve) => {
+      const child = spawn(
+        process.execPath,
+        [CLI_PATH, "login", "--force", "--base-url", baseUrl, "--no-browser", "--no-skill", "--credentials", credPath, "--timeout-ms", "5000"],
+        { env: { ...process.env, ZAO_API_KEY: "", ZAO_NO_BROWSER: "1" } },
+      );
+      let stderr = "";
+      let triggered = false;
+      child.stderr.on("data", (d) => {
+        stderr += d.toString("utf8");
+        if (!triggered) {
+          const m = stderr.match(/http:\/\/127\.0\.0\.1:\d+\/oauth\/authorize\S+/);
+          if (m) {
+            triggered = true;
+            fetch(`${m[0]}&tamper_iss=1`, { redirect: "follow" }).catch(() => {});
+          }
+        }
+      });
+      child.once("close", (code) => resolve({ code, stderr }));
+    });
+    assert.notEqual(badIss.code, 0);
+    assert.match(badIss.stderr, /issuer mismatch/i);
+
+    // 3. Remote --manual / --complete (via stdin) / logout server revoke
+    const { stdout: manualOut } = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, "login", "--manual", "--base-url", baseUrl, "--credentials", credPath],
+      { env: { ...process.env, ZAO_API_KEY: "" } },
+    );
+    const manual = JSON.parse(manualOut);
+    assert.equal(manual.status, "pending");
+    assert.equal(manual.mode, "manual");
+    const manualAuthUrl = new URL(manual.url);
+    assert.equal(manualAuthUrl.searchParams.get("redirect_uri"), `${baseUrl}/oauth/cli-callback`);
+
+    // Simulate user approving in remote browser (capture redirect query params)
+    const approveRes = await fetch(manual.url, { redirect: "manual" });
+    const loc = new URL(approveRes.headers.get("location"));
+    const code = loc.searchParams.get("code");
+    const state = loc.searchParams.get("state");
+    assert.ok(code && state);
+
+    // Tampered state in zao_auth_ payload must fail
+    const badHandoff = `zao_auth_${Buffer.from(JSON.stringify({ code, state: "wrong_state" }), "utf8").toString("base64url")}`;
+    const badComplete = await new Promise((resolve) => {
+      const child = spawn(
+        process.execPath,
+        [CLI_PATH, "login", "--complete", "--request", manual.request_id, "--base-url", baseUrl, "--no-skill", "--credentials", credPath],
+        { env: { ...process.env, ZAO_API_KEY: "" } },
+      );
+      let stderr = "";
+      child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+      child.stdin.end(`${badHandoff}\n`);
+      child.once("close", (exitCode) => resolve({ exitCode, stderr }));
+    });
+    assert.notEqual(badComplete.exitCode, 0);
+    assert.match(badComplete.stderr, /state mismatch/i);
+
+    // Valid handoff completes login
+    const goodHandoff = `zao_auth_${Buffer.from(JSON.stringify({ code, state }), "utf8").toString("base64url")}`;
+    const goodComplete = await new Promise((resolve) => {
+      const child = spawn(
+        process.execPath,
+        [CLI_PATH, "login", "--complete", "--request", manual.request_id, "--base-url", baseUrl, "--no-skill", "--credentials", credPath],
+        { env: { ...process.env, ZAO_API_KEY: "" } },
+      );
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (d) => { stdout += d.toString("utf8"); });
+      child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+      child.stdin.end(`${goodHandoff}\n`);
+      child.once("close", (exitCode) => resolve({ exitCode, stdout, stderr }));
+    });
+    assert.equal(goodComplete.exitCode, 0, goodComplete.stderr);
+    const completedJson = JSON.parse(goodComplete.stdout);
+    assert.equal(completedJson.logged_in, true);
+    assert.equal(completedJson.mode, "manual");
+    assert.equal(completedJson.user.email, "manual@example.com");
+
+    // Logout calls /api/oauth/revoke and removes credentials
+    const { stdout: logoutOut } = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, "logout", "--base-url", baseUrl, "--credentials", credPath],
+      { env: { ...process.env, ZAO_API_KEY: "" } },
+    );
+    const logoutJson = JSON.parse(logoutOut);
+    assert.equal(logoutJson.logged_out, true);
+    assert.equal(logoutJson.server_revoked, true);
+    assert.ok(revokedTokens.some((t) => String(t).startsWith("zx_rt_")));
+    assert.equal(fs.existsSync(credPath), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Zao CLI v0.6: tools, call (--yes exit code 5 guardrail, auto-download + .gitignore, 401 refresh retry), Skill/MCP auto-install & user protection, mcp-headers, and mcp-serve", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zx-cli-v06-mcp-"));
+  const workDir = path.join(tmpDir, "workspace");
+  const fakeHome = path.join(tmpDir, "home");
+  const credPath = path.join(tmpDir, "cfg", "credentials.json");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(fakeHome, { recursive: true });
+
+  let createTasksCalls = 0;
+  let mcpAuthAttempts = 0;
+
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const raw = Buffer.concat(chunks).toString("utf8");
+
+    if (req.url === "/.well-known/oauth-authorization-server") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          issuer: `http://127.0.0.1:${port}`,
+          authorization_endpoint: `http://127.0.0.1:${port}/oauth/authorize`,
+          token_endpoint: `http://127.0.0.1:${port}/api/oauth/token`,
+          registration_endpoint: `http://127.0.0.1:${port}/api/oauth/register`,
+          revocation_endpoint: `http://127.0.0.1:${port}/api/oauth/revoke`,
+        }),
+      );
+      return;
+    }
+
+    if (req.url === "/api/oauth/token" && req.method === "POST") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          access_token: "zx_at_refreshed_mcp",
+          refresh_token: "zx_rt_refreshed_mcp",
+          token_type: "Bearer",
+          expires_in: 3600,
+        }),
+      );
+      return;
+    }
+
+    if (req.url === "/api/oauth/revoke" && req.method === "POST") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ revoked: true }));
+      return;
+    }
+
+    if (req.url === "/mcp" && req.method === "POST") {
+      const msg = JSON.parse(raw);
+      if (msg.method === "initialize") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: "2025-06-18",
+              serverInfo: { name: "zao-mcp", version: "1.0.0" },
+              instructions: "Always estimate_cost before create_tasks.",
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === "tools/list") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              tools: [
+                { name: "get_account", description: "Check account credits", inputSchema: { type: "object", properties: {} } },
+                { name: "create_tasks", description: "Batch generate media", inputSchema: { type: "object", properties: { tasks: { type: "array" } } } },
+              ],
+            },
+          }),
+        );
+        return;
+      }
+      if (msg.method === "tools/call") {
+        mcpAuthAttempts += 1;
+        if (req.headers.authorization === "Bearer zx_at_stale_mcp") {
+          res.writeHead(401, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32001, message: "expired" } }));
+          return;
+        }
+        if (msg.params.name === "get_account") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                content: [{ type: "text", text: JSON.stringify({ credits: { available: 999 } }) }],
+              },
+            }),
+          );
+          return;
+        }
+        if (msg.params.name === "create_tasks") {
+          createTasksCalls += 1;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                content: [{ type: "text", text: "Generated 1 image." }],
+                structuredContent: {
+                  view: "media_studio",
+                  tasks: [
+                    {
+                      task_id: "t1",
+                      status: "succeeded",
+                      image_url: `http://127.0.0.1:${port}/media/poster.png`,
+                    },
+                  ],
+                },
+              },
+            }),
+          );
+          return;
+        }
+      }
+    }
+
+    if (req.url === "/media/poster.png") {
+      res.writeHead(200, { "Content-Type": "image/png" });
+      res.end(Buffer.from("FAKE_PNG_BYTES_1234"));
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // Seed credentials with stale access token (not expired by local clock, triggers server 401 retry)
+    fs.mkdirSync(path.dirname(credPath), { recursive: true });
+    fs.writeFileSync(
+      credPath,
+      JSON.stringify({
+        version: 1,
+        base_url: baseUrl,
+        client_id: "zx_client_mcp",
+        access_token: "zx_at_stale_mcp",
+        refresh_token: "zx_rt_initial_mcp",
+        token_type: "Bearer",
+        expires_at: Date.now() + 30 * 60_000,
+      }),
+      { mode: 0o600 },
+    );
+
+    const env = { ...process.env, ZAO_API_KEY: "", ZAO_HOME_DIR: fakeHome };
+
+    // 1. `zao tools` lists server instructions & tools; `zao tools create_tasks` shows schema
+    const { stdout: toolsOut } = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, "tools", "--base-url", baseUrl, "--credentials", credPath],
+      { env },
+    );
+    assert.match(toolsOut, /Always estimate_cost before create_tasks/);
+    assert.match(toolsOut, /create_tasks/);
+
+    const { stdout: oneToolOut } = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, "tools", "create_tasks", "--base-url", baseUrl, "--credentials", credPath],
+      { env },
+    );
+    assert.match(oneToolOut, /\[requires --yes\]/);
+
+    // 2. `zao call create_tasks` without --yes exits with code 5 and makes 0 server calls
+    await assert.rejects(
+      execFileAsync(
+        process.execPath,
+        [CLI_PATH, "call", "create_tasks", '{"tasks":[]}', "--base-url", baseUrl, "--credentials", credPath],
+        { env, cwd: workDir },
+      ),
+      (err) => {
+        assert.equal(err.code, 5);
+        assert.match(String(err.stderr), /--yes/);
+        return true;
+      },
+    );
+    assert.equal(createTasksCalls, 0);
+
+    // 3. `zao call get_account` hits 401 -> single-flight refresh -> succeeds on retry
+    const { stdout: acctCallOut } = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, "call", "get_account", "{}", "--base-url", baseUrl, "--credentials", credPath],
+      { env, cwd: workDir },
+    );
+    assert.match(acctCallOut, /999/);
+    assert.equal(mcpAuthAttempts, 2);
+
+    // 4. `zao call create_tasks --yes` executes and auto-downloads output into ./zao-outputs/ with .gitignore
+    const { stdout: createOut } = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, "call", "create_tasks", '{"tasks":[]}', "--yes", "--base-url", baseUrl, "--credentials", credPath],
+      { env, cwd: workDir },
+    );
+    assert.equal(createTasksCalls, 1);
+    assert.match(createOut, /Saved: .*zao-outputs[\\/]poster\.png/);
+    assert.equal(fs.readFileSync(path.join(workDir, "zao-outputs", ".gitignore"), "utf8"), "*\n");
+    assert.equal(fs.readFileSync(path.join(workDir, "zao-outputs", "poster.png"), "utf8"), "FAKE_PNG_BYTES_1234");
+
+    // 5. `zao mcp-headers` outputs exact single-line JSON with refreshed Bearer token
+    const { stdout: headersOut } = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, "mcp-headers", "--base-url", baseUrl, "--credentials", credPath],
+      { env },
+    );
+    const headersObj = JSON.parse(headersOut.trim());
+    assert.equal(headersObj.Authorization, "Bearer zx_at_refreshed_mcp");
+    assert.equal(headersObj["X-Client"], "Zao MCP (CLI)");
+
+    // 6. `zao mcp-serve` stdio bridge forwards JSON-RPC initialize & tools/list to /mcp
+    const bridgeOut = await new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [CLI_PATH, "mcp-serve", "--base-url", baseUrl, "--credentials", credPath],
+        { env },
+      );
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (d) => { stdout += d.toString("utf8"); });
+      child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+      child.once("close", (code) => {
+        if (code !== 0) reject(new Error(`mcp-serve exited ${code}: ${stderr}`));
+        else resolve(stdout);
+      });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })}\n`);
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`);
+      child.stdin.end();
+    });
+    const bridgeMsgs = bridgeOut.trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(bridgeMsgs.length, 2);
+    assert.equal(bridgeMsgs[0].result.serverInfo.name, "zao-mcp");
+    assert.equal(bridgeMsgs[1].result.tools.length, 2);
+
+    // 7. Managed Skill & MCP install + user-owned protection
+    // Pre-create user-owned Cursor MCP entry (using exact server name) and user-owned Codex SKILL.md
+    const serverName = JSON.parse(
+      (
+        await execFileAsync(
+          process.execPath,
+          [CLI_PATH, "mcp", "install", "--via", "antigravity", "--base-url", baseUrl, "--credentials", credPath],
+          { env },
+        )
+      ).stdout,
+    ).name;
+
+    const agyMcpPath = path.join(fakeHome, ".gemini", "antigravity", "mcp_config.json");
+    const agySkillPath = path.join(fakeHome, ".gemini", "antigravity", "skills", "zao", "SKILL.md");
+    assert.ok(fs.existsSync(agyMcpPath));
+    assert.ok(fs.existsSync(agySkillPath));
+    const agyMcpJson = JSON.parse(fs.readFileSync(agyMcpPath, "utf8"));
+    assert.equal(agyMcpJson.mcpServers[serverName].args[1], "mcp-serve");
+
+    // Create user-owned Cursor mcp.json entry with same serverName -> must be skipped!
+    const cursorMcpPath = path.join(fakeHome, ".cursor", "mcp.json");
+    fs.mkdirSync(path.dirname(cursorMcpPath), { recursive: true });
+    const userCursorEntry = { type: "http", url: "https://custom.example/mcp" };
+    fs.writeFileSync(cursorMcpPath, JSON.stringify({ mcpServers: { [serverName]: userCursorEntry } }, null, 2));
+
+    const { stdout: cursorInstallOut } = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, "mcp", "install", "--via", "cursor", "--base-url", baseUrl, "--credentials", credPath],
+      { env },
+    );
+    assert.equal(JSON.parse(cursorInstallOut).status, "skipped_user_owned");
+    assert.deepEqual(JSON.parse(fs.readFileSync(cursorMcpPath, "utf8")).mcpServers[serverName], userCursorEntry);
+
+    // Create user-owned Codex SKILL.md (without managed marker) + fake codex binary -> MCP installed, user SKILL preserved!
+    const codexSkillPath = path.join(fakeHome, ".agents", "skills", "zao", "SKILL.md");
+    fs.mkdirSync(path.dirname(codexSkillPath), { recursive: true });
+    fs.writeFileSync(codexSkillPath, "# My Custom User Skill\n");
+
+    const fakeCodexBin = path.join(tmpDir, "fake-codex.mjs");
+    const codexLogPath = path.join(tmpDir, "codex-calls.log");
+    fs.writeFileSync(
+      fakeCodexBin,
+      `#!/usr/bin/env node
+import fs from "node:fs";
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(codexLogPath)}, JSON.stringify(args) + "\\n");
+if (args[0] === "mcp" && args[1] === "get") process.exit(1);
+process.exit(0);
+`,
+      { mode: 0o755 },
+    );
+
+    const { stdout: codexInstallOut } = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, "mcp", "install", "--via", "codex", "--base-url", baseUrl, "--credentials", credPath],
+      { env: { ...env, ZAO_CODEX_BIN: fakeCodexBin } },
+    );
+    assert.equal(JSON.parse(codexInstallOut).status, "installed");
+    assert.equal(fs.readFileSync(codexSkillPath, "utf8"), "# My Custom User Skill\n");
+    const codexCalls = fs.readFileSync(codexLogPath, "utf8");
+    assert.match(codexCalls, /mcp-serve/);
+
+    // Fake claude binary -> verifies headersHelper registration
+    const fakeClaudeBin = path.join(tmpDir, "fake-claude.mjs");
+    const claudeLogPath = path.join(tmpDir, "claude-calls.log");
+    fs.writeFileSync(
+      fakeClaudeBin,
+      `#!/usr/bin/env node
+import fs from "node:fs";
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(claudeLogPath)}, JSON.stringify(args) + "\\n");
+if (args[0] === "mcp" && args[1] === "get") {
+  const calls = fs.readFileSync(${JSON.stringify(claudeLogPath)}, "utf8").trim().split("\\n");
+  if (calls.length === 1) process.exit(1); // Not registered yet on first check
+  console.log("Status: Connected");
+  process.exit(0);
+}
+process.exit(0);
+`,
+      { mode: 0o755 },
+    );
+
+    const { stdout: claudeInstallOut } = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, "mcp", "install", "--via", "claude-code", "--base-url", baseUrl, "--credentials", credPath],
+      { env: { ...env, ZAO_CLAUDE_BIN: fakeClaudeBin } },
+    );
+    assert.equal(JSON.parse(claudeInstallOut).status, "installed");
+    const claudeCalls = fs.readFileSync(claudeLogPath, "utf8");
+    assert.match(claudeCalls, /add-json/);
+    assert.match(claudeCalls, /headersHelper/);
+    assert.match(claudeCalls, /mcp-headers/);
+
+    // 8. Logout removes managed Antigravity MCP & managed skills while leaving user-owned files intact
+    await execFileAsync(
+      process.execPath,
+      [CLI_PATH, "logout", "--base-url", baseUrl, "--credentials", credPath],
+      { env: { ...env, ZAO_CLAUDE_BIN: fakeClaudeBin, ZAO_CODEX_BIN: fakeCodexBin } },
+    );
+    assert.equal(JSON.parse(fs.readFileSync(agyMcpPath, "utf8")).mcpServers[serverName], undefined);
+    assert.equal(fs.existsSync(agySkillPath), false);
+    assert.deepEqual(JSON.parse(fs.readFileSync(cursorMcpPath, "utf8")).mcpServers[serverName], userCursorEntry);
+    assert.equal(fs.readFileSync(codexSkillPath, "utf8"), "# My Custom User Skill\n");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
