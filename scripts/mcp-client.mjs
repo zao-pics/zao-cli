@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import { CLI_VERSION, inspectRegistration } from "./agent-setup.mjs";
 import { CliError, ensureDirSecure, EXIT } from "./lock.mjs";
 
 /**
@@ -11,6 +12,7 @@ import { CliError, ensureDirSecure, EXIT } from "./lock.mjs";
  */
 export const BILLABLE_MCP_TOOLS = new Set([
   "create_tasks",
+  "analyze_media",
   "remove_background",
   "upscale_image",
   "concat_videos",
@@ -168,6 +170,31 @@ function oneLine(text, max = 100) {
   return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
 }
 
+export async function handleCheckCommand(ctx, host) {
+  const account = await sendMcpRpc("tools/call", { name: "get_account", arguments: {} }, ctx);
+  const data = account?.structuredContent;
+  if (account?.isError || !data?.credits) {
+    throw new CliError("无法通过 get_account 验证造像账户，请检查授权。", EXIT.ERROR, "account_check_failed");
+  }
+  const list = await sendMcpRpc("tools/list", {}, ctx);
+  const tools = (list?.tools ?? []).map((tool) => tool.name);
+  if (!tools.includes("get_account")) {
+    throw new CliError("MCP 工具列表缺少 get_account。", EXIT.ERROR, "tools_check_failed");
+  }
+  const registration = await inspectRegistration(host, ctx.baseUrl, ctx.savedCreds?.path);
+  console.log(JSON.stringify({
+    auth_source: ctx.authSource,
+    user: data.user,
+    credits: data.credits,
+    scopes: data.credential?.scopes,
+    tools,
+    registration,
+  }, null, 2));
+  if (["disabled", "unverified", "cli_not_found"].includes(registration.status)) {
+    process.exitCode = EXIT.ERROR;
+  }
+}
+
 export async function handleToolsCommand(opts, ctx) {
   const [initResult, listResult] = await Promise.all([
     sendMcpRpc(
@@ -175,7 +202,7 @@ export async function handleToolsCommand(opts, ctx) {
       {
         protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: {},
-        clientInfo: { name: "zao-cli", version: ctx.cliVersion || "0.6.0" },
+        clientInfo: { name: "zao-cli", version: ctx.cliVersion || CLI_VERSION },
       },
       ctx,
       { allowAnonymous: true, timeoutMs: 30_000 },
@@ -492,7 +519,14 @@ export async function handleCallCommand(opts, ctx) {
   const rawSpec = opts.args ?? opts.positional[1];
   const toolArgs = await parseCallArgs(rawSpec);
 
-  if (BILLABLE_MCP_TOOLS.has(toolName) && !opts.yes) {
+  // Only skip the CLI gate for unambiguously free requests. Never forward
+  // a JSON confirmation without --yes, even if the caller supplies it.
+  const keys = Object.keys(toolArgs);
+  const imageProbe = toolName === "analyze_media" && keys.length === 1 && keys[0] === "image_url";
+  const closeOnly = toolName === "sandbox_exec" && toolArgs.close_session === true &&
+    keys.every((key) => key === "close_session" || key === "session_id");
+  const needsApproval = BILLABLE_MCP_TOOLS.has(toolName) && !imageProbe && !closeOnly;
+  if (needsApproval && !opts.yes) {
     const hint =
       toolName === "create_tasks"
         ? "请先运行 `zao call estimate_cost '<同构 tasks JSON>'` 预估积分，向用户说明费用并获得明确同意后，再追加 `--yes` 执行。"
@@ -503,7 +537,7 @@ export async function handleCallCommand(opts, ctx) {
   const timeoutMs = Math.max(30_000, Math.min(opts.timeoutMs || 90_000, 300_000));
   const result = await sendMcpRpc(
     "tools/call",
-    { name: toolName, arguments: toolArgs },
+    { name: toolName, arguments: needsApproval ? { ...toolArgs, confirmed: true } : toolArgs },
     ctx,
     { allowAnonymous: false, timeoutMs },
   );

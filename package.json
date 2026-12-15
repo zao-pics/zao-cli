@@ -1,7 +1,7 @@
 {
   "name": "@zao-pics/cli",
-  "version": "0.6.0",
-  "description": "Zero-dependency CLI & MCP bridge for Zao (造像) multimodal AI — OAuth 2.1 PKCE login, auto Skill & MCP setup, all 21 MCP tools, image/video/audio generation, and media sandbox.",
+  "version": "0.7.0",
+  "description": "Zero-dependency CLI & MCP bridge for Zao (造像) multimodal AI — OAuth 2.1 PKCE login, auto Skill & MCP setup, Grok Bot connector handoff, all 21 MCP tools, image/video/audio generation, and media sandbox.",
   "type": "module",
   "license": "Apache-2.0",
   "homepage": "https://zao.pics",

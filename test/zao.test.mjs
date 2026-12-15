@@ -169,10 +169,16 @@ test("Agent Plugin CLI supports models filtering, account, async image generate,
     const { stdout: acctOut } = await run(["account"]);
     assert.equal(JSON.parse(acctOut).credits.available, 500);
 
+    const before = requests.length;
+    for (const command of ["generate", "edit", "video", "speech", "sfx", "music", "concat", "overlay", "smart-crop"]) {
+      await assert.rejects(run([command]), (error) => error.code === 5 && /--yes/.test(error.stderr));
+    }
+    assert.equal(requests.length, before, "no uploads or submissions without approval");
+
     // 3. generate skips video model placed first in catalog and uses POST /v1/generations
     const imgOutPath = path.join(tmpDir, "pic.png");
     const { stdout: genOut } = await run([
-      "generate", "--prompt", "red fox", "--aspect", "16:9", "--tier", "2K", "--out", imgOutPath, "--client", "Claude Code",
+      "generate", "--yes", "--prompt", "red fox", "--aspect", "16:9", "--tier", "2K", "--out", imgOutPath, "--client", "Claude Code",
     ]);
     const genJson = JSON.parse(genOut);
     assert.equal(genJson.model, "gpt-image-2.6");
@@ -192,7 +198,7 @@ test("Agent Plugin CLI supports models filtering, account, async image generate,
     fs.writeFileSync(refAud, Buffer.from("MP3"));
 
     const { stdout: vidOut } = await run([
-      "video",
+      "video", "--yes",
       "--prompt", "dance",
       "--resolution", "480p",
       "--duration", "5",
@@ -344,7 +350,7 @@ test("Agent Plugin CLI supports audio (voices/speech/sfx/music), sandbox (concat
     // 2. speech + idempotency-key + webhook-url + --out
     const voOut = path.join(tmpDir, "vo.mp3");
     const { stdout: speechOut } = await run([
-      "speech",
+      "speech", "--yes",
       "--text",
       "Hello Zao",
       "--voice",
@@ -366,19 +372,19 @@ test("Agent Plugin CLI supports audio (voices/speech/sfx/music), sandbox (concat
 
     // 3. sfx & music
     const sfxOut = path.join(tmpDir, "sfx.mp3");
-    const { stdout: sfxStdout } = await run(["sfx", "--prompt", "camera shutter", "--duration", "2", "--out", sfxOut]);
+    const { stdout: sfxStdout } = await run(["sfx", "--yes", "--prompt", "camera shutter", "--duration", "2", "--out", sfxOut]);
     assert.equal(JSON.parse(sfxStdout).id, "at_sfx");
     assert.ok(fs.existsSync(sfxOut));
 
     const musicOut = path.join(tmpDir, "bgm.mp3");
-    const { stdout: musicStdout } = await run(["music", "--prompt", "calm lofi", "--instrumental", "--out", musicOut]);
+    const { stdout: musicStdout } = await run(["music", "--yes", "--prompt", "calm lofi", "--instrumental", "--out", musicOut]);
     assert.equal(JSON.parse(musicStdout).id, "at_music");
     assert.ok(fs.existsSync(musicOut));
 
     // 4. concat with clips, voiceover, bgm ducking, subtitles, and --out
     const concatOut = path.join(tmpDir, "final.mp4");
     const { stdout: concatStdout } = await run([
-      "concat",
+      "concat", "--yes",
       "--clip",
       "vt_1",
       "--clip",
@@ -415,7 +421,7 @@ test("Agent Plugin CLI supports audio (voices/speech/sfx/music), sandbox (concat
     fs.writeFileSync(heroImg, Buffer.from("PNG"));
     const ovOut = path.join(tmpDir, "ov.png");
     const { stdout: ovStdout } = await run([
-      "overlay",
+      "overlay", "--yes",
       "--image",
       heroImg,
       "--template",
@@ -446,7 +452,7 @@ test("Agent Plugin CLI supports audio (voices/speech/sfx/music), sandbox (concat
     // 6. smart-crop with multiple aspects
     const cropsDir = path.join(tmpDir, "crops");
     const { stdout: cropStdout } = await run([
-      "smart-crop",
+      "smart-crop", "--yes",
       "--image",
       "https://assets.example.com/u/1.png",
       "--aspect",
@@ -614,10 +620,26 @@ test("Agent Plugin CLI supports OAuth 2.1 PKCE S256 login (0600 credentials), au
     assert.equal(whoamiJson.account.credits.available, 888);
     assert.equal(lastAuthHeader, "Bearer zx_at_oauth_live_token");
 
+    const { stdout: reused } = await execFileAsync(process.execPath, [
+      CLI_PATH, "login", "--mcp", "--via", "grokbot", "--base-url", baseUrl,
+      "--credentials", credPath, "--no-browser", "--timeout-ms", "2000",
+    ], { env: { ...process.env, ZAO_API_KEY: "stale-env-key", ZAO_CLIENT: "" } });
+    assert.equal(JSON.parse(reused).reused, true);
+    assert.equal(JSON.parse(reused).mcp.status, "requires_host_action");
+    assert.doesNotMatch(reused, /zx_at_|zx_rt_|stale-env-key/);
+    assert.equal(lastAuthHeader, "Bearer zx_at_oauth_live_token");
+
+    // Logging out a different origin must not remove the signed-in profile.
+    const { stdout: otherOut } = await execFileAsync(process.execPath, [
+      CLI_PATH, "logout", "--base-url", "https://unused.invalid", "--credentials", credPath,
+    ]);
+    assert.equal(JSON.parse(otherOut).removed, false);
+    assert.ok(fs.existsSync(credPath));
+
     // 3. `logout` deletes saved credentials
     const { stdout: logoutOut } = await execFileAsync(
       process.execPath,
-      [CLI_PATH, "logout", "--credentials", credPath],
+      [CLI_PATH, "logout", "--base-url", baseUrl, "--credentials", credPath],
       { env: { ...process.env, ZAO_API_KEY: "" } },
     );
     assert.equal(JSON.parse(logoutOut).logged_out, true);
@@ -922,7 +944,7 @@ test("Agent Plugin CLI adapts quote parameters per modality (SFX/TTS/Music/Image
 
     // 6. Overlay preserves --cta alongside --subtitle and --bullet
     await run([
-      "overlay",
+      "overlay", "--yes",
       "--image",
       "https://assets.example.com/hero.png",
       "--title",
@@ -943,7 +965,7 @@ test("Agent Plugin CLI adapts quote parameters per modality (SFX/TTS/Music/Image
 });
 
 
-test("Zao CLI v0.6: --help, --version, balance, status, and single-flight refresh lock prevent token replay under concurrency", async () => {
+test("Zao CLI: --help, --version, balance, status, and single-flight refresh lock prevent token replay under concurrency", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zx-cli-v06-lock-"));
   const credPath = path.join(tmpDir, "zao", "credentials.json");
   let refreshCalls = 0;
@@ -1038,7 +1060,8 @@ test("Zao CLI v0.6: --help, --version, balance, status, and single-flight refres
     const { stdout: emptyOut } = await execFileAsync(process.execPath, [CLI_PATH]);
     assert.match(emptyOut, /Usage:/);
     const { stdout: verOut } = await execFileAsync(process.execPath, [CLI_PATH, "--version"]);
-    assert.equal(verOut.trim(), "0.6.0");
+    assert.equal(verOut.trim(), "0.7.0");
+    assert.match(helpOut, /login --mcp --via grokbot/);
 
     // 2. Seed expired credentials and fire 5 concurrent `whoami` calls
     fs.mkdirSync(path.dirname(credPath), { recursive: true });
@@ -1103,7 +1126,7 @@ test("Zao CLI v0.6: --help, --version, balance, status, and single-flight refres
   }
 });
 
-test("Zao CLI v0.6: detached login worker survives timeout and rejoins; rejects tampered iss; supports --manual + revoke", async () => {
+test("Zao CLI: detached login worker survives timeout and rejoins; rejects tampered iss; supports --manual + revoke", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zx-cli-v06-login-"));
   const credPath = path.join(tmpDir, "zao", "credentials.json");
   let registerCount = 0;
@@ -1266,12 +1289,14 @@ test("Zao CLI v0.6: detached login worker survives timeout and rejoins; rejects 
     // 3. Remote --manual / --complete (via stdin) / logout server revoke
     const { stdout: manualOut } = await execFileAsync(
       process.execPath,
-      [CLI_PATH, "login", "--manual", "--base-url", baseUrl, "--credentials", credPath],
+      [CLI_PATH, "login", "--manual", "--mcp", "--via", "grokbot", "--base-url", baseUrl, "--credentials", credPath],
       { env: { ...process.env, ZAO_API_KEY: "" } },
     );
     const manual = JSON.parse(manualOut);
     assert.equal(manual.status, "pending");
     assert.equal(manual.mode, "manual");
+    assert.equal(lastClientName, "Zao for Grok Bot");
+    assert.match(manual.complete_command, /--mcp --via grokbot$/);
     const manualAuthUrl = new URL(manual.url);
     assert.equal(manualAuthUrl.searchParams.get("redirect_uri"), `${baseUrl}/oauth/cli-callback`);
 
@@ -1303,7 +1328,7 @@ test("Zao CLI v0.6: detached login worker survives timeout and rejoins; rejects 
     const goodComplete = await new Promise((resolve) => {
       const child = spawn(
         process.execPath,
-        [CLI_PATH, "login", "--complete", "--request", manual.request_id, "--base-url", baseUrl, "--no-skill", "--credentials", credPath],
+        [CLI_PATH, "login", "--complete", "--request", manual.request_id, "--base-url", baseUrl, "--mcp", "--via", "grokbot", "--credentials", credPath],
         { env: { ...process.env, ZAO_API_KEY: "" } },
       );
       let stdout = "";
@@ -1318,8 +1343,16 @@ test("Zao CLI v0.6: detached login worker survives timeout and rejoins; rejects 
     assert.equal(completedJson.logged_in, true);
     assert.equal(completedJson.mode, "manual");
     assert.equal(completedJson.user.email, "manual@example.com");
+    assert.equal(completedJson.mcp.host, "grokbot");
+    assert.equal(completedJson.mcp.status, "requires_host_action");
+    assert.equal(completedJson.skill, undefined);
+    assert.equal(fs.existsSync(path.join(path.dirname(credPath), "mcp.json")), false);
+    assert.doesNotMatch(JSON.stringify(completedJson.mcp), /zx_at_|zx_rt_/);
 
-    // Logout calls /api/oauth/revoke and removes credentials
+    // One file may hold multiple servers. Only revoke and remove this server.
+    const saved = JSON.parse(fs.readFileSync(credPath, "utf8"));
+    saved.profiles["https://other.invalid"] = { access_token: "other-login", client_id: "other-client" };
+    fs.writeFileSync(credPath, JSON.stringify(saved));
     const { stdout: logoutOut } = await execFileAsync(
       process.execPath,
       [CLI_PATH, "logout", "--base-url", baseUrl, "--credentials", credPath],
@@ -1329,14 +1362,18 @@ test("Zao CLI v0.6: detached login worker survives timeout and rejoins; rejects 
     assert.equal(logoutJson.logged_out, true);
     assert.equal(logoutJson.server_revoked, true);
     assert.ok(revokedTokens.some((t) => String(t).startsWith("zx_rt_")));
-    assert.equal(fs.existsSync(credPath), false);
+    assert.ok(!revokedTokens.includes("other-login"));
+    const remaining = JSON.parse(fs.readFileSync(credPath, "utf8"));
+    assert.equal(remaining.base_url, "https://other.invalid");
+    assert.equal(remaining.access_token, "other-login");
+    assert.deepEqual(Object.keys(remaining.profiles), ["https://other.invalid"]);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
     await new Promise((resolve) => server.close(resolve));
   }
 });
 
-test("Zao CLI v0.6: tools, call (--yes exit code 5 guardrail, auto-download + .gitignore, 401 refresh retry), Skill/MCP auto-install & user protection, mcp-headers, and mcp-serve", async () => {
+test("Zao CLI: tools, call (--yes exit code 5 guardrail, auto-download + .gitignore, 401 refresh retry), Skill/MCP auto-install & user protection, mcp-headers, and mcp-serve", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zx-cli-v06-mcp-"));
   const workDir = path.join(tmpDir, "workspace");
   const fakeHome = path.join(tmpDir, "home");
@@ -1433,12 +1470,20 @@ test("Zao CLI v0.6: tools, call (--yes exit code 5 guardrail, auto-download + .g
               id: msg.id,
               result: {
                 content: [{ type: "text", text: JSON.stringify({ credits: { available: 999 } }) }],
+                structuredContent: { credits: { available: 999 }, user: { email: "mock@example.com" } },
               },
             }),
           );
           return;
         }
+        if (["sandbox_exec", "analyze_media"].includes(msg.params.name)) {
+          assert.equal(msg.params.arguments.confirmed, undefined);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "free" }] } }));
+          return;
+        }
         if (msg.params.name === "create_tasks") {
+          assert.equal(msg.params.arguments.confirmed, true);
           createTasksCalls += 1;
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(
@@ -1538,6 +1583,31 @@ test("Zao CLI v0.6: tools, call (--yes exit code 5 guardrail, auto-download + .g
     assert.match(acctCallOut, /999/);
     assert.equal(mcpAuthAttempts, 2);
 
+    const { stdout: checkOut } = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, "check", "--via", "grokbot", "--base-url", baseUrl, "--credentials", credPath],
+      { env: { ...env, ZAO_API_KEY: "stale-env-key" } },
+    );
+    const check = JSON.parse(checkOut);
+    assert.equal(check.auth_source, "credentials");
+    assert.equal(check.credits.available, 999);
+    assert.equal(check.registration.status, "verify_in_bot");
+    assert.ok(check.tools.includes("create_tasks"));
+    assert.doesNotMatch(checkOut, /zx_at_|zx_rt_|stale-env-key/);
+    await assert.rejects(
+      execFileAsync(process.execPath, [CLI_PATH, "call", "analyze_media", '{"profile":"qa","confirmed":true}', "--base-url", baseUrl, "--credentials", credPath], { env }),
+      (err) => err.code === 5,
+    );
+
+    for (const [name, args] of [
+      ["analyze_media", { image_url: "https://example.com/test.png" }],
+      ["sandbox_exec", { close_session: true, session_id: "test" }],
+    ]) {
+      const { stdout } = await execFileAsync(process.execPath,
+        [CLI_PATH, "call", name, JSON.stringify(args), "--base-url", baseUrl, "--credentials", credPath], { env });
+      assert.match(stdout, /free/);
+    }
+
     // 4. `zao call create_tasks --yes` executes and auto-downloads output into ./zao-outputs/ with .gitignore
     const { stdout: createOut } = await execFileAsync(
       process.execPath,
@@ -1559,13 +1629,21 @@ test("Zao CLI v0.6: tools, call (--yes exit code 5 guardrail, auto-download + .g
     assert.equal(headersObj.Authorization, "Bearer zx_at_refreshed_mcp");
     assert.equal(headersObj["X-Client"], "Zao MCP (CLI)");
 
-    // 6. `zao mcp-serve` stdio bridge forwards JSON-RPC initialize & tools/list to /mcp
+    // 6. Grok Bot starts the exact connector returned by the CLI.
+    const { stdout: grokOut } = await execFileAsync(
+      process.execPath,
+      [CLI_PATH, "mcp", "install", "--via", "grokbot", "--base-url", baseUrl, "--credentials", credPath],
+      { env: { ...env, CURSOR_AGENT: "1" } },
+    );
+    const grok = JSON.parse(grokOut);
+    assert.equal(grok.status, "requires_host_action");
+    assert.equal(grok.host, "grokbot");
+    assert.equal(grok.transport, "stdio");
+    assert.equal(grok.command, process.execPath);
+    assert.deepEqual(grok.args.slice(1), ["mcp-serve", "--base-url", baseUrl, "--credentials", credPath, "--via", "grokbot"]);
+    assert.equal(fs.existsSync(path.join(fakeHome, ".cursor")), false);
     const bridgeOut = await new Promise((resolve, reject) => {
-      const child = spawn(
-        process.execPath,
-        [CLI_PATH, "mcp-serve", "--base-url", baseUrl, "--credentials", credPath],
-        { env },
-      );
+      const child = spawn(grok.command, grok.args, { env });
       let stdout = "";
       let stderr = "";
       child.stdout.on("data", (d) => { stdout += d.toString("utf8"); });
@@ -1629,7 +1707,13 @@ test("Zao CLI v0.6: tools, call (--yes exit code 5 guardrail, auto-download + .g
 import fs from "node:fs";
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(codexLogPath)}, JSON.stringify(args) + "\\n");
-if (args[0] === "mcp" && args[1] === "get") process.exit(1);
+if (args[0] === "mcp" && args[1] === "get") {
+  const added = fs.readFileSync(${JSON.stringify(codexLogPath)}, "utf8").trim().split("\\n")
+    .map(line => JSON.parse(line)).find(call => call[1] === "add");
+  if (!added) process.exit(1);
+  const command = process.env.USER_CHANGED ? "user-command" : added[4];
+  console.log(JSON.stringify({ name: args[2], transport: {command, args: added.slice(5)} }));
+}
 process.exit(0);
 `,
       { mode: 0o755 },
@@ -1645,6 +1729,12 @@ process.exit(0);
     const codexCalls = fs.readFileSync(codexLogPath, "utf8");
     assert.match(codexCalls, /mcp-serve/);
 
+    const checkCodex = (changed) => execFileAsync(process.execPath,
+      [CLI_PATH, "check", "--via", "codex", "--base-url", baseUrl, "--credentials", credPath],
+      { env: { ...env, ZAO_CODEX_BIN: fakeCodexBin, USER_CHANGED: changed } });
+    assert.equal(JSON.parse((await checkCodex("")).stdout).registration.status, "registered");
+    await assert.rejects(checkCodex("1"), (err) => JSON.parse(err.stdout).registration.status === "unverified");
+
     // Fake claude binary -> verifies headersHelper registration
     const fakeClaudeBin = path.join(tmpDir, "fake-claude.mjs");
     const claudeLogPath = path.join(tmpDir, "claude-calls.log");
@@ -1657,6 +1747,7 @@ fs.appendFileSync(${JSON.stringify(claudeLogPath)}, JSON.stringify(args) + "\\n"
 if (args[0] === "mcp" && args[1] === "get") {
   const calls = fs.readFileSync(${JSON.stringify(claudeLogPath)}, "utf8").trim().split("\\n");
   if (calls.length === 1) process.exit(1); // Not registered yet on first check
+  console.log("URL: ${baseUrl}/mcp");
   console.log("Status: Connected");
   process.exit(0);
 }
@@ -1680,8 +1771,9 @@ process.exit(0);
     await execFileAsync(
       process.execPath,
       [CLI_PATH, "logout", "--base-url", baseUrl, "--credentials", credPath],
-      { env: { ...env, ZAO_CLAUDE_BIN: fakeClaudeBin, ZAO_CODEX_BIN: fakeCodexBin } },
+      { env: { ...env, ZAO_CLAUDE_BIN: fakeClaudeBin, ZAO_CODEX_BIN: fakeCodexBin, USER_CHANGED: "1" } },
     );
+    assert.doesNotMatch(fs.readFileSync(codexLogPath, "utf8"), /"remove"/);
     assert.equal(JSON.parse(fs.readFileSync(agyMcpPath, "utf8")).mcpServers[serverName], undefined);
     assert.equal(fs.existsSync(agySkillPath), false);
     assert.deepEqual(JSON.parse(fs.readFileSync(cursorMcpPath, "utf8")).mcpServers[serverName], userCursorEntry);

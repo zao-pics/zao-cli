@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 造像 (Zao) 多模态 Agent CLI v0.6.0（零外部依赖，需要 Node.js >= 18）
+// 造像 (Zao) 多模态 Agent CLI（零外部依赖，需要 Node.js >= 18）
 // 支持命令：login / logout / whoami / balance / status / tools / call / mcp / mcp-headers / mcp-serve
 //          models / account / quote (estimate) / upload / generate / edit / video / task
 //          voices / speech / sfx / music / concat / overlay / smart-crop
@@ -13,13 +13,12 @@ import {
   detectAgentHost,
 } from "./agent-setup.mjs";
 import {
-  handleBalanceCommand,
+  handleAccountCommand,
   handleLoginCommand,
   handleLogoutCommand,
   handleMcpCommand,
   handleMcpHeadersCommand,
   handleStatusCommand,
-  handleWhoamiCommand,
   loadSavedCredentials,
   refreshCredentialsIfNeeded,
   runLoginWorkerCommand,
@@ -38,6 +37,7 @@ import {
 import { CliError, EXIT } from "./lock.mjs";
 import {
   handleCallCommand,
+  handleCheckCommand,
   handleMcpServeCommand,
   handleToolsCommand,
 } from "./mcp-client.mjs";
@@ -85,18 +85,21 @@ Usage:
 
 Agent & Auth Commands:
   login [--mcp] [--via <host>] [--manual]   Sign in via OAuth 2.1 PKCE (+ auto Skill & optional MCP)
+  login --mcp --force                       Start a new authorization instead of reusing the current login
+  login --mcp --via grokbot                 Sign in and return Command connector settings for Grok Bot
   login --complete --request <id>           Complete remote --manual login (reads auth code from stdin)
   login --cancel [--request <id>]           Cancel a pending login request
   logout                                    Revoke tokens on server and remove local credentials/MCP/skill
+  check [--via <host>]                      Check account, credits, tools and host registration (no generation)
   whoami                                    Verify signed-in account, email, scopes, and credits (JSON)
   balance [--json]                          Show credit balance, scopes, cap, and top-up link
   status [--json]                           Local-only sign-in, skill, and MCP registration status
   tools [name] [--json]                     List live Zao MCP tools (21 tools) or inspect one tool schema
   call <tool> ['<json>'|@file|-] [--yes]    Call any Zao MCP tool (--yes required for billable tools)
-  mcp install|remove|status [--via <host>]  Manage Zao MCP registration for Claude Code/Codex/Cursor/Antigravity
+  mcp install|remove|status [--via <host>]  Manage local MCP registrations or get Grok Bot connector settings
   mcp-headers / mcp-serve                   Plumbing used by MCP clients to reuse CLI sign-in
 
-REST Shortcut Commands:
+REST Shortcut Commands (generation and processing require --yes after approval):
   models [--kind image|video|audio|tool]    List available models
   account                                   Raw GET /v1/account JSON
   quote --model <id> [spec flags]           Estimate credit cost before submitting
@@ -457,15 +460,9 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function assertConfirmIfRequired(opts, commandName) {
-  if (process.env.ZAO_REQUIRE_CONFIRM === "1" && !opts.yes) {
-    throw new CliError(
-      `已启用 ZAO_REQUIRE_CONFIRM=1：请先运行 \`zao quote\` 确认积分费用，再为 \`zao ${commandName}\` 添加 \`--yes\`。`,
-      EXIT.NEEDS_CONFIRMATION,
-      "confirmation_required",
-    );
-  }
-}
+const PROCESSING_COMMANDS = new Set([
+  "generate", "edit", "video", "speech", "sfx", "music", "concat", "overlay", "smart-crop",
+]);
 
 async function uploadMediaToStorage(baseUrl, apiKey, clientName, inputPath, expectedKind) {
   if (/^https:\/\//i.test(inputPath)) {
@@ -561,7 +558,6 @@ async function downloadFile(url, outPath) {
 }
 
 async function handleImageCommand(opts, ctx) {
-  assertConfirmIfRequired(opts, opts.command);
   const { baseUrl, apiKey, clientName } = ctx;
   const prompt = opts.prompt || opts.positional[0];
   if (!prompt) throw new CliError("缺少 --prompt 参数。", EXIT.USAGE);
@@ -638,7 +634,6 @@ async function handleImageCommand(opts, ctx) {
 }
 
 async function handleVideoCommand(opts, ctx) {
-  assertConfirmIfRequired(opts, "video");
   const { baseUrl, apiKey, clientName } = ctx;
   const prompt = opts.prompt || opts.positional[0];
   if (!prompt) throw new CliError("缺少 --prompt 参数。", EXIT.USAGE);
@@ -764,10 +759,13 @@ async function resolveAuth(opts, bundled, baseUrl) {
   if (opts.apiKey?.trim()) {
     return { apiKey: opts.apiKey.trim(), authSource: "flag", savedCreds: null };
   }
-  if (process.env.ZAO_API_KEY?.trim()) {
+  // Host bridges and setup verification must use the OAuth account selected at login.
+  // A stale shell key must never replace it, including after logout.
+  const useLogin = opts.credentials || opts.command === "mcp-serve" || opts.via;
+  if (!useLogin && process.env.ZAO_API_KEY?.trim()) {
     return { apiKey: process.env.ZAO_API_KEY.trim(), authSource: "env", savedCreds: null };
   }
-  if (bundled.apiKey?.trim()) {
+  if (!useLogin && bundled.apiKey?.trim()) {
     return { apiKey: bundled.apiKey.trim(), authSource: "config", savedCreds: null };
   }
   const saved = loadSavedCredentials(baseUrl, opts.credentials);
@@ -794,6 +792,14 @@ export async function runCli(argv) {
   if (opts.command === "__login-worker") {
     await runLoginWorkerCommand(opts);
     return;
+  }
+
+  if (PROCESSING_COMMANDS.has(opts.command) && !opts.yes) {
+    throw new CliError(
+      `请先估价并获得用户确认，再为 zao ${opts.command} 添加 --yes。`,
+      EXIT.NEEDS_CONFIRMATION,
+      "confirmation_required",
+    );
   }
 
   const bundled = loadBundledConfig();
@@ -1142,26 +1148,13 @@ export async function runCli(argv) {
     return;
   }
 
-  if (opts.command === "whoami") {
-    await handleWhoamiCommand(opts, ctx);
+  if (opts.command === "check") {
+    await handleCheckCommand(ctx, hostInfo.host);
     return;
   }
 
-  if (opts.command === "balance") {
-    await handleBalanceCommand(opts, ctx);
-    return;
-  }
-
-  if (opts.command === "account") {
-    const resp = await fetch(`${baseUrl}/v1/account`, {
-      headers: buildHeaders(apiKey, clientName),
-    });
-    const data = await resp.json().catch(() => null);
-    if (resp.status === 401) {
-      throw new CliError("造像认证已过期或无效，请重新运行 `zao login`。", EXIT.AUTH_REQUIRED, "unauthorized");
-    }
-    if (!resp.ok) throw new Error(data?.error?.message || `查询账户状态失败 (HTTP ${resp.status})`);
-    console.log(JSON.stringify(data, null, 2));
+  if (["whoami", "balance", "account"].includes(opts.command)) {
+    await handleAccountCommand(opts, ctx);
     return;
   }
 
@@ -1194,37 +1187,31 @@ export async function runCli(argv) {
   }
 
   if (opts.command === "speech") {
-    assertConfirmIfRequired(opts, "speech");
     await handleSpeechCommand(opts, ctx);
     return;
   }
 
   if (opts.command === "sfx") {
-    assertConfirmIfRequired(opts, "sfx");
     await handleSfxCommand(opts, ctx);
     return;
   }
 
   if (opts.command === "music") {
-    assertConfirmIfRequired(opts, "music");
     await handleMusicCommand(opts, ctx);
     return;
   }
 
   if (opts.command === "concat") {
-    assertConfirmIfRequired(opts, "concat");
     await handleConcatCommand(opts, ctx);
     return;
   }
 
   if (opts.command === "overlay") {
-    assertConfirmIfRequired(opts, "overlay");
     await handleOverlayCommand(opts, ctx);
     return;
   }
 
   if (opts.command === "smart-crop") {
-    assertConfirmIfRequired(opts, "smart-crop");
     await handleSmartCropCommand(opts, ctx);
     return;
   }

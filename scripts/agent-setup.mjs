@@ -29,13 +29,13 @@ const CANONICAL_ZAO_SCRIPT = (() => {
 export const CLI_VERSION = (() => {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
-    return typeof pkg.version === "string" && pkg.version ? pkg.version : "0.6.0";
+    return typeof pkg.version === "string" && pkg.version ? pkg.version : "0.7.0";
   } catch {
-    return "0.6.0";
+    return "0.7.0";
   }
 })();
 
-export const SUPPORTED_HOSTS = new Set(["claude-code", "codex", "cursor", "antigravity", "other"]);
+export const SUPPORTED_HOSTS = new Set(["claude-code", "codex", "cursor", "antigravity", "grokbot", "other"]);
 export const MANAGED_SKILL_MARKER_PREFIX = "<!-- managed-by: @zao-pics/cli";
 
 function resolveHomeDir(env = process.env) {
@@ -51,7 +51,7 @@ export function detectAgentHost(opts = {}, env = process.env) {
   if (explicit) {
     if (!SUPPORTED_HOSTS.has(explicit)) {
       throw new CliError(
-        `不支持的 --via 宿主：${explicit}（可选：claude-code / codex / cursor / antigravity / other）`,
+        `不支持的 --via 宿主：${explicit}（可选：${[...SUPPORTED_HOSTS].join(" / ")}）`,
         EXIT.USAGE,
         "invalid_host",
       );
@@ -83,6 +83,7 @@ export function defaultClientNameForHost(host) {
   if (host === "codex") return "Zao for Codex";
   if (host === "cursor") return "Zao for Cursor";
   if (host === "antigravity") return "Zao for Antigravity";
+  if (host === "grokbot") return "Zao for Grok Bot";
   return "Zao CLI";
 }
 
@@ -136,7 +137,7 @@ function getMcpLockPath(configDir) {
   return path.join(configDir, "mcp.lock");
 }
 
-export function buildManagedSkillContent({ baseUrl, hasMcpRegistration = false }) {
+export function buildManagedSkillContent({ host, baseUrl, hasMcpRegistration = false }) {
   const cleanBase = normalizeBaseUrl(baseUrl);
   const baseFlag = cleanBase !== "https://zao.pics" ? ` --base-url ${cleanBase}` : "";
   const lines = [
@@ -150,28 +151,15 @@ export function buildManagedSkillContent({ baseUrl, hasMcpRegistration = false }
     "",
   ];
 
-  if (hasMcpRegistration) {
-    lines.push(
-      "Zao MCP is registered for new sessions. **Prefer Zao MCP tools first** (`get_account`, `list_models`, `list_voices`, `search_skills`, `load_skill`, `estimate_cost`, `create_tasks`, `wait_tasks`, `analyze_media`, `render_overlay`, `concat_videos`, `remove_background`, `upscale_image`).",
-      "",
-      `Use the \`zao\` CLI when Zao MCP tools are not loaded in the current session, to upload local files, to download media locally, or to sign in again (\`zao login --mcp${baseFlag}\`).`,
-      "",
-    );
-  } else {
-    lines.push(
-      `Use the \`zao\` CLI connected to \`${cleanBase}\` to access all Zao multimodal creation and post-processing tools:`,
-      "",
-    );
-  }
-
+  const via = host ? ` --via ${host}` : "";
+  const flags = baseFlag + via;
   lines.push(
-    "## Operating Rules",
-    "",
-    `1. **Inspect before creating (0 credits)**: Run \`zao whoami${baseFlag}\`, \`zao balance${baseFlag}\`, and \`zao tools${baseFlag}\` to see the signed-in account, credit balance, and live tool schemas.`,
-    `2. **Load methodology for complex projects**: Call \`zao call search_skills '{}'\` and \`zao call load_skill '{"skill_id":"..."}'\` for commercial reels, poster series, or video remakes.`,
-    `3. **Always quote before spending**: Run \`zao call estimate_cost '{"tasks":[...]}'${baseFlag}\`, show the exact credit cost to the user, and wait for explicit confirmation before passing \`--yes\` to billable tools (\`create_tasks\`, \`remove_background\`, \`upscale_image\`, \`concat_videos\`, \`render_overlay\`, \`sandbox_exec\`).`,
-    `4. **Local files & outputs**: Upload local files via \`zao upload <path>${baseFlag}\` (returns \`file_url\`). Finished outputs from \`zao call\` are saved automatically to \`./zao-outputs/\` (ignored by git).`,
-    `5. **Re-authenticate if needed**: If a command exits with code 3 (auth expired), run \`zao login${hasMcpRegistration ? " --mcp" : ""}${baseFlag}\`.`,
+    "Prefer native Zao MCP tools when loaded. Use get_account to verify the active account.",
+    `For CLI fallback, run \`zao check${flags}\` for the account, balance and tools; inspect schemas with \`zao tools <name>${flags}\`.`,
+    `For complex projects, use search_skills and load_skill. For local files use \`zao upload <path>${flags}\`.`,
+    "Before spending, call estimate_cost with the exact tasks, or with tool and (for analyze_media) analysis_mode. Show the quote and wait for explicit approval. Requote after changes.",
+    `After approval pass confirmed: true to native MCP or use \`zao call <tool> '<json>'${flags} --yes\`. Never submit through both paths.`,
+    `When authorization expires, run \`zao login${hasMcpRegistration ? " --mcp" : ""}${flags}\`.`,
     "",
   );
   return lines.join("\n");
@@ -197,7 +185,7 @@ export function installManagedSkill({ host, baseUrl, configDir, hasMcpRegistrati
     return { status: "skipped_user_owned", host, path: skillPath };
   }
 
-  const content = buildManagedSkillContent({ baseUrl, hasMcpRegistration });
+  const content = buildManagedSkillContent({ host, baseUrl, hasMcpRegistration });
   const prev = fs.existsSync(skillPath) ? fs.readFileSync(skillPath, "utf8") : null;
   if (prev !== content) {
     writeFileAtomic(skillPath, content, 0o644);
@@ -217,7 +205,7 @@ export function installManagedSkill({ host, baseUrl, configDir, hasMcpRegistrati
   return { status: prev === content ? "unchanged" : "installed", host, path: skillPath };
 }
 
-export function removeManagedSkills(configDir) {
+export function removeManagedSkills(configDir, baseUrlFilter) {
   const registryPath = getSkillsRegistryPath(configDir);
   const reg = readJsonSafe(registryPath, null);
   const files = reg?.files && typeof reg.files === "object" ? reg.files : {};
@@ -229,7 +217,7 @@ export function removeManagedSkills(configDir) {
     if (!fs.existsSync(skillPath)) {
       continue;
     }
-    if (!isManagedSkillFile(skillPath)) {
+    if ((baseUrlFilter && meta.baseUrl !== baseUrlFilter) || !isManagedSkillFile(skillPath)) {
       kept[skillPath] = meta;
       continue;
     }
@@ -321,6 +309,44 @@ async function runBin(bin, args, timeoutMs = 20_000) {
   return execFileAsync(bin, args, { timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 });
 }
 
+function claudeConnected(output) {
+  return /\bconnected\b/i.test(output) && !/\b(?:not connected|failed|error|disconnected)\b/i.test(output);
+}
+
+function matchesBridge(entry, bridge) {
+  return Boolean(entry && bridge && entry.command === bridge.command &&
+    JSON.stringify(entry.args) === JSON.stringify(bridge.args));
+}
+
+function claudeHasUrl(output, url) {
+  return output.split(/\r?\n/).some((line) => line.trim().replace(/^URL:\s*/i, "") === url);
+}
+
+// This checks the host, not just our bookkeeping. Even a matching registration
+// does not prove the current chat has loaded it.
+export async function inspectRegistration(host, baseUrl, credentialsPath, env = process.env) {
+  const name = mcpServerNameForBaseUrl(baseUrl);
+  if (host === "grokbot") return { host, name, status: "verify_in_bot" };
+  if (host === "other") return { host, name, status: "cli_only" };
+  const bridge = credentialsPath && buildStdioBridgeEntry(baseUrl, credentialsPath);
+  try {
+    if (host === "codex") {
+      const { stdout } = await runBin(env.ZAO_CODEX_BIN || "codex", ["mcp", "get", name, "--json"]);
+      const entry = JSON.parse(stdout);
+      if (entry.enabled === false) return { host, name, status: "disabled" };
+      return { host, name, status: entry.name === name && matchesBridge(entry.transport, bridge) ? "registered" : "unverified" };
+    }
+    if (host === "claude-code") {
+      const { stdout } = await runBin(env.ZAO_CLAUDE_BIN || "claude", ["mcp", "get", name], 35_000);
+      return { host, name, status: claudeHasUrl(stdout, `${normalizeBaseUrl(baseUrl)}/mcp`) && claudeConnected(stdout) ? "connected" : "unverified" };
+    }
+    const config = readJsonSafe(getJsonMcpConfigPath(host, env), null);
+    return { host, name, status: matchesBridge(config?.mcpServers?.[name], bridge) ? "registered" : "unverified" };
+  } catch (err) {
+    return { host, name, status: err?.code === "ENOENT" ? "cli_not_found" : "unverified" };
+  }
+}
+
 export async function installManagedMcp({
   host,
   baseUrl,
@@ -332,6 +358,21 @@ export async function installManagedMcp({
   const absCreds = path.resolve(credentialsPath);
   const serverName = mcpServerNameForBaseUrl(cleanBase);
   const mcpUrl = `${cleanBase}/mcp`;
+
+  // Grok Bot owns its connectors. The Bot can add a Command connector from
+  // these fields, but only Grok Bot can confirm installation or remove it.
+  if (host === "grokbot") {
+    const bridge = buildStdioBridgeEntry(cleanBase, absCreds);
+    return {
+      status: "requires_host_action",
+      host,
+      name: serverName,
+      transport: "stdio",
+      command: bridge.command,
+      args: [...bridge.args, "--via", host],
+      message: "请让 Grok Bot 用返回的 name、command 和 args 添加命令型 MCP 连接器，再通过该连接器调用 get_account 验证。连接器由 Grok Bot 管理。",
+    };
+  }
 
   if (!["claude-code", "codex", "cursor", "antigravity"].includes(host)) {
     return {
@@ -361,10 +402,9 @@ export async function installManagedMcp({
         const signature = entrySignature(mcpConfigObj);
 
         // Check if user already has an unmanaged entry with the same name.
-        let alreadyExistsInClaude = false;
+        let claudeOutput;
         try {
-          await runBin(claudeBin, ["mcp", "get", serverName], 15_000);
-          alreadyExistsInClaude = true;
+          claudeOutput = (await runBin(claudeBin, ["mcp", "get", serverName], 15_000)).stdout;
         } catch (err) {
           if (err?.code === "ENOENT") {
             return {
@@ -377,7 +417,7 @@ export async function installManagedMcp({
           // Non-zero exit from `claude mcp get` means not registered yet.
         }
 
-        if (alreadyExistsInClaude && !existingManaged) {
+        if (claudeOutput !== undefined && (!existingManaged || !claudeHasUrl(claudeOutput, mcpUrl))) {
           return {
             status: "skipped_user_owned",
             host,
@@ -386,7 +426,7 @@ export async function installManagedMcp({
           };
         }
 
-        if (alreadyExistsInClaude && existingManaged) {
+        if (claudeOutput !== undefined && existingManaged) {
           if (existingManaged.signature === signature) {
             return { status: "unchanged", host, name: serverName, url: mcpUrl };
           }
@@ -411,7 +451,7 @@ export async function installManagedMcp({
         if (env.ZAO_SKIP_MCP_VERIFY !== "1") {
           try {
             const { stdout: getOut } = await runBin(claudeBin, ["mcp", "get", serverName], 35_000);
-            if (/failed|error|disconnected/i.test(getOut) && !/connected/i.test(getOut)) {
+            if (!claudeConnected(getOut)) {
               throw new Error(getOut.trim() || "MCP health check did not report Connected");
             }
           } catch (err) {
@@ -452,10 +492,9 @@ export async function installManagedMcp({
         const bridge = buildStdioBridgeEntry(cleanBase, absCreds);
         const signature = entrySignature(bridge);
 
-        let alreadyExistsInCodex = false;
+        let codexOutput;
         try {
-          await runBin(codexBin, ["mcp", "get", serverName], 15_000);
-          alreadyExistsInCodex = true;
+          codexOutput = (await runBin(codexBin, ["mcp", "get", serverName, "--json"], 15_000)).stdout;
         } catch (err) {
           if (err?.code === "ENOENT") {
             return {
@@ -467,7 +506,7 @@ export async function installManagedMcp({
           }
         }
 
-        if (alreadyExistsInCodex && !existingManaged) {
+        if (codexOutput !== undefined && !matchesBridge(JSON.parse(codexOutput).transport, existingManaged?.config)) {
           return {
             status: "skipped_user_owned",
             host,
@@ -476,7 +515,7 @@ export async function installManagedMcp({
           };
         }
 
-        if (alreadyExistsInCodex && existingManaged) {
+        if (codexOutput !== undefined && existingManaged) {
           if (existingManaged.signature === signature) {
             return { status: "unchanged", host, name: serverName, url: mcpUrl };
           }
@@ -601,25 +640,24 @@ export async function removeManagedMcp({ configDir, hostFilter = null, baseUrlFi
           continue;
         }
 
-        if (item.host === "claude-code") {
-          const claudeBin = env.ZAO_CLAUDE_BIN || "claude";
+        if (item.host === "claude-code" || item.host === "codex") {
+          const codex = item.host === "codex";
+          const bin = codex ? env.ZAO_CODEX_BIN || "codex" : env.ZAO_CLAUDE_BIN || "claude";
           try {
-            await runBin(claudeBin, ["mcp", "remove", "-s", "user", item.name], 15_000);
+            const { stdout } = await runBin(bin, ["mcp", "get", item.name, ...(codex ? ["--json"] : [])]);
+            const matches = codex
+              ? matchesBridge(JSON.parse(stdout).transport, item.config)
+              : claudeHasUrl(stdout, item.url);
+            if (!matches) {
+              skipped.push({ host: item.host, name: item.name, reason: "modified_by_user" });
+              continue;
+            }
+            await runBin(bin, ["mcp", "remove", ...(codex ? [] : ["-s", "user"]), item.name], 15_000);
+            removed.push({ host: item.host, name: item.name });
           } catch {
-            // Best-effort removal (may already be gone).
+            remaining[key] = item;
+            skipped.push({ host: item.host, name: item.name, reason: "unverified_or_remove_failed" });
           }
-          removed.push({ host: item.host, name: item.name });
-          continue;
-        }
-
-        if (item.host === "codex") {
-          const codexBin = env.ZAO_CODEX_BIN || "codex";
-          try {
-            await runBin(codexBin, ["mcp", "remove", item.name], 15_000);
-          } catch {
-            // Best-effort removal.
-          }
-          removed.push({ host: item.host, name: item.name });
           continue;
         }
 

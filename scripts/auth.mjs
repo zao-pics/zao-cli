@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import {
   defaultClientNameForHost,
   detectAgentHost,
+  getSkillFilePath,
   installManagedMcp,
   installManagedSkill,
   listManagedMcp,
@@ -160,14 +161,24 @@ export function saveCredentials(record, overridePath) {
   return filePath;
 }
 
-export function clearCredentials(overridePath) {
-  const filePath = getCredentialsPath(overridePath);
-  let removed = false;
-  if (fs.existsSync(filePath)) {
-    fs.unlinkSync(filePath);
-    removed = true;
+function clearCredentials(filePath, baseUrl, saved) {
+  if (saved) {
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    const profiles = { ...raw.profiles };
+    delete profiles[baseUrl];
+    const current = normalizeBaseUrl(raw.base_url);
+    if (current && current !== baseUrl) {
+      writeJsonAtomic(filePath, { ...raw, profiles }, 0o600);
+    } else {
+      const next = Object.keys(profiles).find((key) => profiles[key]?.access_token);
+      if (next) {
+        writeJsonAtomic(filePath, { version: 1, ...profiles[next], base_url: next, profiles }, 0o600);
+      } else {
+        fs.unlinkSync(filePath);
+      }
+    }
   }
-  return { logged_out: true, removed, credentials_path: filePath };
+  return { logged_out: true, removed: Boolean(saved), credentials_path: filePath };
 }
 
 export function generatePkcePair() {
@@ -569,49 +580,8 @@ export async function runLoginWorkerCommand(opts) {
       clientName,
     });
 
-    const acct = await fetchAccountIdentity(baseUrl, tokenData.access_token, clientName);
-    const expiresIn = Number(tokenData.expires_in);
-    const tokenExpiresAt =
-      Number.isFinite(expiresIn) && expiresIn > 0 ? Date.now() + expiresIn * 1000 : undefined;
-
-    const savedPath = await withFileLock(
-      getCredentialsLockPath(credentialsPath),
-      async () =>
-        saveCredentials(
-          {
-            base_url: baseUrl,
-            client_id: clientId,
-            access_token: tokenData.access_token,
-            refresh_token: tokenData.refresh_token,
-            token_type: tokenData.token_type || "Bearer",
-            scope: tokenData.scope || scope,
-            expires_at: tokenExpiresAt,
-            ...(acct?.user?.email ? { user_email: acct.user.email } : {}),
-            ...(acct?.user?.id ? { user_id: acct.user.id } : {}),
-          },
-          credentialsPath,
-        ),
-      { waitMs: 10_000, staleMs: 30_000, op: "oauth-save" },
-    );
-
-    writeJsonAtomic(
-      resultPath,
-      {
-        ok: true,
-        flowId,
-        finishedAt: Date.now(),
-        result: {
-          logged_in: true,
-          base_url: baseUrl,
-          client_id: clientId,
-          scope: tokenData.scope || scope,
-          ...(acct?.user ? { user: acct.user } : {}),
-          ...(tokenExpiresAt ? { expires_at: new Date(tokenExpiresAt).toISOString() } : {}),
-          credentials_path: savedPath,
-        },
-      },
-      0o600,
-    );
+    const result = await saveLogin({ baseUrl, clientId, clientName, credentialsPath, scope, tokenData });
+    writeJsonAtomic(resultPath, { ok: true, flowId, finishedAt: Date.now(), result }, 0o600);
     cleanupFileQuiet(pendingPath);
   } catch (err) {
     writeFailure(err?.message || String(err));
@@ -621,6 +591,52 @@ export async function runLoginWorkerCommand(opts) {
       await new Promise((resolve) => server.close(resolve));
     }
   }
+}
+
+function publicLoginResult(saved, acct) {
+  return {
+    logged_in: true,
+    base_url: saved.base_url,
+    client_id: saved.client_id,
+    scope: saved.scope,
+    ...(acct?.user ? { user: acct.user } : {}),
+    ...(saved.expires_at ? { expires_at: new Date(saved.expires_at).toISOString() } : {}),
+    credentials_path: saved.path,
+  };
+}
+
+async function saveLogin({ baseUrl, clientId, clientName, credentialsPath, scope, tokenData }) {
+  const acct = await fetchAccountIdentity(baseUrl, tokenData.access_token, clientName);
+  const expiresIn = Number(tokenData.expires_in);
+  const record = {
+    base_url: baseUrl,
+    client_id: clientId,
+    access_token: tokenData.access_token,
+    refresh_token: tokenData.refresh_token,
+    token_type: tokenData.token_type || "Bearer",
+    scope: tokenData.scope || scope || DEFAULT_OAUTH_SCOPE,
+    expires_at: Number.isFinite(expiresIn) && expiresIn > 0 ? Date.now() + expiresIn * 1000 : undefined,
+    user_email: acct?.user?.email,
+    user_id: acct?.user?.id,
+  };
+  const savedPath = await withFileLock(
+    getCredentialsLockPath(credentialsPath),
+    async () => saveCredentials(record, credentialsPath),
+    { waitMs: 10_000, staleMs: 30_000, op: "oauth-save" },
+  );
+  return publicLoginResult({ ...record, path: savedPath }, acct);
+}
+
+async function finishLogin(opts, hostInfo, result) {
+  const { mcpResult, skillResult } = await applyPostLoginIntegrations({
+    opts, hostInfo, baseUrl: result.base_url, credentialsPath: result.credentials_path,
+    configDir: path.dirname(result.credentials_path),
+  });
+  console.log(JSON.stringify({
+    ...result,
+    ...(skillResult ? { skill: skillResult } : {}),
+    ...(mcpResult ? { mcp: mcpResult } : {}),
+  }, null, 2));
 }
 
 async function applyPostLoginIntegrations({ opts, baseUrl, hostInfo, credentialsPath, configDir }) {
@@ -638,7 +654,7 @@ async function applyPostLoginIntegrations({ opts, baseUrl, hostInfo, credentials
   }
 
   let skillResult = null;
-  const shouldInstallSkill = !opts.noSkill && hostInfo.host !== "other";
+  const shouldInstallSkill = !opts.noSkill && getSkillFilePath(hostInfo.host) !== null;
   if (shouldInstallSkill) {
     const managedMcpList = listManagedMcp(configDir).filter(
       (item) => item.host === hostInfo.host && normalizeBaseUrl(item.baseUrl) === normalizeBaseUrl(baseUrl),
@@ -647,7 +663,7 @@ async function applyPostLoginIntegrations({ opts, baseUrl, hostInfo, credentials
       host: hostInfo.host,
       baseUrl,
       configDir,
-      hasMcpRegistration: managedMcpList.length > 0,
+      hasMcpRegistration: mcpResult ? ["installed", "unchanged"].includes(mcpResult.status) : managedMcpList.length > 0,
     });
     if (skillResult?.status === "skipped_user_owned") {
       console.error(`保留已有自定义 Skill：${skillResult.path}`);
@@ -799,59 +815,16 @@ async function handleManualComplete(opts, { baseUrl, hostInfo, configDir, creden
     clientName: pending.clientName || defaultClientNameForHost(hostInfo.host),
   });
 
-  const acct = await fetchAccountIdentity(effectiveBase, tokenData.access_token, pending.clientName);
-  const expiresIn = Number(tokenData.expires_in);
-  const tokenExpiresAt =
-    Number.isFinite(expiresIn) && expiresIn > 0 ? Date.now() + expiresIn * 1000 : undefined;
-
-  const savedPath = await withFileLock(
-    getCredentialsLockPath(credentialsPath),
-    async () =>
-      saveCredentials(
-        {
-          base_url: effectiveBase,
-          client_id: pending.clientId,
-          access_token: tokenData.access_token,
-          refresh_token: tokenData.refresh_token,
-          token_type: tokenData.token_type || "Bearer",
-          scope: tokenData.scope || pending.scope || DEFAULT_OAUTH_SCOPE,
-          expires_at: tokenExpiresAt,
-          ...(acct?.user?.email ? { user_email: acct.user.email } : {}),
-          ...(acct?.user?.id ? { user_id: acct.user.id } : {}),
-        },
-        credentialsPath,
-      ),
-    { waitMs: 10_000, staleMs: 30_000, op: "oauth-save" },
-  );
-
-  cleanupFileQuiet(reqFile);
-
-  const { mcpResult, skillResult } = await applyPostLoginIntegrations({
-    opts,
+  const result = await saveLogin({
     baseUrl: effectiveBase,
-    hostInfo,
-    credentialsPath: savedPath,
-    configDir,
+    clientId: pending.clientId,
+    clientName: pending.clientName,
+    credentialsPath,
+    scope: pending.scope,
+    tokenData,
   });
-
-  console.log(
-    JSON.stringify(
-      {
-        logged_in: true,
-        mode: "manual",
-        base_url: effectiveBase,
-        client_id: pending.clientId,
-        scope: tokenData.scope || pending.scope || DEFAULT_OAUTH_SCOPE,
-        ...(acct?.user ? { user: acct.user } : {}),
-        ...(tokenExpiresAt ? { expires_at: new Date(tokenExpiresAt).toISOString() } : {}),
-        credentials_path: savedPath,
-        ...(skillResult ? { skill: skillResult } : {}),
-        ...(mcpResult ? { mcp: mcpResult } : {}),
-      },
-      null,
-      2,
-    ),
-  );
+  cleanupFileQuiet(reqFile);
+  await finishLogin(opts, hostInfo, { ...result, mode: "manual" });
 }
 
 function handleLoginCancel(opts, { baseUrl, configDir }) {
@@ -907,26 +880,7 @@ export async function handleLoginCommand(opts, { baseUrl, clientName: explicitCl
     const completed = readJsonSafe(resultPath, null);
     if (completed?.ok && completed.result?.logged_in && Date.now() - (completed.finishedAt || 0) < 10 * 60_000) {
       cleanupFileQuiet(resultPath);
-      const { mcpResult, skillResult } = await applyPostLoginIntegrations({
-        opts,
-        baseUrl,
-        hostInfo,
-        credentialsPath: completed.result.credentials_path || credentialsPath,
-        configDir,
-      });
-      console.log(
-        JSON.stringify(
-          {
-            ...completed.result,
-            rejoined: true,
-            ...(skillResult ? { skill: skillResult } : {}),
-            ...(mcpResult ? { mcp: mcpResult } : {}),
-          },
-          null,
-          2,
-        ),
-      );
-      return;
+      return finishLogin(opts, hostInfo, { ...completed.result, rejoined: true });
     }
   }
 
@@ -939,6 +893,19 @@ export async function handleLoginCommand(opts, { baseUrl, clientName: explicitCl
     if (pending) stopBackgroundWorker(pendingPath);
     cleanupFileQuiet(resultPath);
     pending = null;
+  }
+
+  // Running the setup prompt again should not create another OAuth grant.
+  // Never use an ambient API key for this check or expand previously granted scopes.
+  if (!rejoined && opts.mcp && !opts.force && !opts.scope && !opts.clientId && !opts.client && !explicitClientName) {
+    const saved = loadSavedCredentials(baseUrl, credentialsPath);
+    const active = saved && await refreshCredentialsIfNeeded(baseUrl, saved, credentialsPath);
+    if (active?.access_token) {
+      const acct = await fetchAccountIdentity(baseUrl, active.access_token, clientName);
+      if (acct?.credits) {
+        return finishLogin(opts, hostInfo, { ...publicLoginResult(active, acct), reused: true });
+      }
+    }
   }
 
   const flowId = rejoined ? pending.flowId : crypto.randomBytes(8).toString("hex");
@@ -1002,66 +969,20 @@ export async function handleLoginCommand(opts, { baseUrl, clientName: explicitCl
 
   const deadline = Date.now() + loginTimeoutMs;
   while (Date.now() < deadline) {
+    // Read after checking liveness so we also see the worker's final atomic write.
+    const alive = pidAlive(pending.pid);
     const outcome = readJsonSafe(resultPath, null);
-    if (outcome && outcome.flowId === flowId) {
+    if (outcome?.flowId === flowId) {
       cleanupFileQuiet(resultPath);
       if (!outcome.ok) {
         throw new CliError(outcome.error || "OAuth 登录失败。", EXIT.ERROR, "oauth_login_failed");
       }
-      const { mcpResult, skillResult } = await applyPostLoginIntegrations({
-        opts,
-        baseUrl,
-        hostInfo,
-        credentialsPath: outcome.result.credentials_path || credentialsPath,
-        configDir,
-      });
-      console.log(
-        JSON.stringify(
-          {
-            ...outcome.result,
-            ...(rejoined ? { rejoined: true } : {}),
-            ...(skillResult ? { skill: skillResult } : {}),
-            ...(mcpResult ? { mcp: mcpResult } : {}),
-          },
-          null,
-          2,
-        ),
-      );
-      return;
+      return finishLogin(opts, hostInfo, { ...outcome.result, ...(rejoined ? { rejoined: true } : {}) });
     }
-
-    if (!pidAlive(pending.pid)) {
-      // Worker exited right before writing outcome? Re-check once.
-      const finalOutcome = readJsonSafe(resultPath, null);
-      if (finalOutcome && finalOutcome.flowId === flowId) {
-        cleanupFileQuiet(resultPath);
-        if (!finalOutcome.ok) {
-          throw new CliError(finalOutcome.error || "OAuth 登录失败。", EXIT.ERROR, "oauth_login_failed");
-        }
-        const { mcpResult, skillResult } = await applyPostLoginIntegrations({
-          opts,
-          baseUrl,
-          hostInfo,
-          credentialsPath: finalOutcome.result.credentials_path || credentialsPath,
-          configDir,
-        });
-        console.log(
-          JSON.stringify(
-            {
-              ...finalOutcome.result,
-              ...(skillResult ? { skill: skillResult } : {}),
-              ...(mcpResult ? { mcp: mcpResult } : {}),
-            },
-            null,
-            2,
-          ),
-        );
-        return;
-      }
+    if (!alive) {
       cleanupFileQuiet(pendingPath);
       throw new CliError("本地登录辅助进程意外退出，请重新运行 `zao login`。", EXIT.ERROR, "worker_exited");
     }
-
     await sleep(60);
   }
 
@@ -1079,17 +1000,19 @@ async function revokeServerTokensBestEffort(baseUrl, saved) {
     const endpoints = await discoverOAuthEndpoints(baseUrl, 8_000);
     if (!endpoints.revocation_endpoint) return { attempted: false, ok: true };
     const tokens = [saved.refresh_token, saved.access_token].filter(Boolean);
+    let ok = true;
     for (const token of tokens) {
       const body = new URLSearchParams({ token });
       if (saved.client_id) body.set("client_id", saved.client_id);
-      await fetch(endpoints.revocation_endpoint, {
+      const response = await fetch(endpoints.revocation_endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
         body: body.toString(),
         signal: AbortSignal.timeout(8_000),
-      }).catch(() => {});
+      }).catch(() => null);
+      if (!response?.ok) ok = false;
     }
-    return { attempted: true, ok: true };
+    return { attempted: true, ok };
   } catch (err) {
     return { attempted: true, ok: false, error: err?.message || String(err) };
   }
@@ -1099,17 +1022,19 @@ export async function handleLogoutCommand(opts, { baseUrl } = {}) {
   const credentialsPath = getCredentialsPath(opts.credentials);
   const configDir = path.dirname(credentialsPath);
   const effectiveBase = normalizeBaseUrl(baseUrl || "https://zao.pics");
-  const saved = loadSavedCredentials(effectiveBase, credentialsPath);
 
   // Stop any pending background login for this server as well.
   const { pendingPath, resultPath } = loginFlowPaths(configDir, effectiveBase);
   stopBackgroundWorker(pendingPath);
   cleanupFileQuiet(resultPath);
 
+  const { saved, cleared } = await withFileLock(getCredentialsLockPath(credentialsPath), async () => {
+    const saved = loadSavedCredentials(effectiveBase, credentialsPath);
+    return { saved, cleared: clearCredentials(credentialsPath, effectiveBase, saved) };
+  });
   const revoke = await revokeServerTokensBestEffort(effectiveBase, saved);
-  const cleared = clearCredentials(credentialsPath);
   const mcpCleanup = await removeManagedMcp({ configDir, baseUrlFilter: effectiveBase });
-  const skillCleanup = removeManagedSkills(configDir);
+  const skillCleanup = removeManagedSkills(configDir, effectiveBase);
 
   console.log(
     JSON.stringify(
@@ -1117,6 +1042,7 @@ export async function handleLogoutCommand(opts, { baseUrl } = {}) {
         ...cleared,
         server_revoked: revoke.attempted ? revoke.ok : false,
         mcp_removed: mcpCleanup.removed,
+        mcp_skipped: mcpCleanup.skipped,
         skills_removed: skillCleanup.removed,
       },
       null,
@@ -1125,7 +1051,7 @@ export async function handleLogoutCommand(opts, { baseUrl } = {}) {
   );
 }
 
-export async function handleWhoamiCommand(opts, { baseUrl, apiKey, authSource, savedCreds, clientName, buildHeaders }) {
+export async function handleAccountCommand(opts, { baseUrl, apiKey, authSource, savedCreds, clientName, buildHeaders }) {
   const resp = await fetch(`${baseUrl}/v1/account`, {
     headers: buildHeaders(apiKey, clientName),
     signal: AbortSignal.timeout(15_000),
@@ -1137,35 +1063,28 @@ export async function handleWhoamiCommand(opts, { baseUrl, apiKey, authSource, s
   if (!resp.ok) {
     throw new CliError(data?.error?.message || `查询账户状态失败 (HTTP ${resp.status})`, EXIT.ERROR);
   }
-  console.log(
-    JSON.stringify(
-      {
-        base_url: baseUrl,
-        auth_source: authSource,
-        ...(data?.user ? { user: data.user } : {}),
-        ...(savedCreds?.path ? { credentials_path: savedCreds.path } : {}),
-        ...(savedCreds?.client_id ? { client_id: savedCreds.client_id } : {}),
-        ...(savedCreds?.scope ? { scope: savedCreds.scope } : {}),
-        ...(savedCreds?.expires_at ? { expires_at: new Date(savedCreds.expires_at).toISOString() } : {}),
-        account: data,
-      },
-      null,
-      2,
-    ),
-  );
-}
-
-export async function handleBalanceCommand(opts, { baseUrl, apiKey, clientName, buildHeaders }) {
-  const resp = await fetch(`${baseUrl}/v1/account`, {
-    headers: buildHeaders(apiKey, clientName),
-    signal: AbortSignal.timeout(15_000),
-  });
-  const data = await resp.json().catch(() => null);
-  if (resp.status === 401) {
-    throw new CliError("造像认证已过期或无效，请重新运行 `zao login`。", EXIT.AUTH_REQUIRED, "unauthorized");
+  if (opts.command === "account") {
+    console.log(JSON.stringify(data, null, 2));
+    return;
   }
-  if (!resp.ok) {
-    throw new CliError(data?.error?.message || `查询积分余额失败 (HTTP ${resp.status})`, EXIT.ERROR);
+  if (opts.command === "whoami") {
+    console.log(
+      JSON.stringify(
+        {
+          base_url: baseUrl,
+          auth_source: authSource,
+          ...(data?.user ? { user: data.user } : {}),
+          ...(savedCreds?.path ? { credentials_path: savedCreds.path } : {}),
+          ...(savedCreds?.client_id ? { client_id: savedCreds.client_id } : {}),
+          ...(savedCreds?.scope ? { scope: savedCreds.scope } : {}),
+          ...(savedCreds?.expires_at ? { expires_at: new Date(savedCreds.expires_at).toISOString() } : {}),
+          account: data,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
   }
   const topupUrl = `${normalizeBaseUrl(baseUrl)}/pricing`;
   if (opts.json) {
@@ -1205,8 +1124,11 @@ export function handleStatusCommand(opts, { baseUrl }) {
   const saved = loadSavedCredentials(baseUrl, credentialsPath);
   const expiresAt = typeof saved?.expires_at === "number" ? saved.expires_at : null;
   const expired = expiresAt !== null ? expiresAt <= Date.now() : false;
-  const skills = listManagedSkills(configDir);
-  const mcpEntries = listManagedMcp(configDir);
+  const host = opts.via && detectAgentHost(opts).host;
+  const matches = (item) => normalizeBaseUrl(item.baseUrl) === normalizeBaseUrl(baseUrl) &&
+    (!host || item.host === host);
+  const skills = listManagedSkills(configDir).filter(matches);
+  const mcpEntries = listManagedMcp(configDir).filter(matches);
 
   const payload = {
     signed_in: Boolean(saved?.access_token),
@@ -1304,8 +1226,17 @@ export async function handleMcpCommand(opts, { baseUrl }) {
   const credentialsPath = getCredentialsPath(opts.credentials);
   const configDir = path.dirname(credentialsPath);
 
+  const hostFilter = opts.via ? detectAgentHost(opts).host : null;
+  if (hostFilter === "grokbot" && (sub === "status" || sub === "remove")) {
+    const message = sub === "status"
+      ? "请通过 Grok Bot 的造像连接器调用 get_account 验证连接。"
+      : "请在 Grok Bot 中移除造像连接器。";
+    console.log(JSON.stringify({ host: hostFilter, status: "requires_host_action", message }, null, 2));
+    return;
+  }
   if (sub === "status") {
-    const entries = listManagedMcp(configDir);
+    const entries = listManagedMcp(configDir).filter((entry) =>
+      normalizeBaseUrl(entry.baseUrl) === normalizeBaseUrl(baseUrl) && (!hostFilter || entry.host === hostFilter));
     console.log(JSON.stringify({ config_dir: configDir, registrations: entries }, null, 2));
     return;
   }
@@ -1320,30 +1251,18 @@ export async function handleMcpCommand(opts, { baseUrl }) {
       );
     }
     const hostInfo = detectAgentHost(opts);
-    const result = await installManagedMcp({
-      host: hostInfo.host,
-      baseUrl,
-      credentialsPath,
-      configDir,
+    const { mcpResult: result } = await applyPostLoginIntegrations({
+      opts: { ...opts, mcp: true }, hostInfo, baseUrl, credentialsPath, configDir,
     });
-    if (!opts.noSkill && hostInfo.host !== "other") {
-      installManagedSkill({
-        host: hostInfo.host,
-        baseUrl,
-        configDir,
-        hasMcpRegistration: result.status === "installed" || result.status === "unchanged",
-      });
-    }
     console.log(JSON.stringify(result, null, 2));
     return;
   }
 
   if (sub === "remove") {
-    const hostFilter = opts.via ? detectAgentHost(opts).host : null;
     const result = await removeManagedMcp({
       configDir,
       hostFilter,
-      baseUrlFilter: opts.baseUrl ? baseUrl : null,
+      baseUrlFilter: baseUrl,
     });
     console.log(JSON.stringify(result, null, 2));
     return;
